@@ -1,0 +1,21 @@
+// blas_copy.comp — y = x
+// Workgroup size: 256
+// Push constants: n (number of elements)
+
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;
+} pc;
+
+layout(binding = 0, set = 0) readonly  buffer BufX { float x[]; };
+layout(binding = 1, set = 0) writeonly buffer BufY { float y[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) return;
+    y[idx] = x[idx];
+}

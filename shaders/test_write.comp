@@ -1,0 +1,7 @@
+// test_write.comp — Minimal test shader that writes 1.0 to p[0]
+#version 450
+layout(local_size_x = 1) in;
+layout(binding = 0, set = 0) buffer BufP { float p[]; };
+void main() {
+    p[0] = 1.0;
+}

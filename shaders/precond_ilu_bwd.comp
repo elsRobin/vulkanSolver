@@ -1,0 +1,79 @@
+// precond_ilu_bwd.comp — Multi-color ILU(0) Backward Substitution (P2 Optimized)
+//
+// Solves U * z = y where U is the upper-triangular part of the ILU(0) factor.
+// U has non-unit diagonal: z[i] = (y[i] - sum(U[i][j]*z[j])) / U[i][i]
+//   sum over all neighbours j where cell i is neighbour of face (uAddr[f] == i)
+//
+// P1 OPTIMIZATION: CSR row-format traversal instead of O(nFaces) full scan.
+// P2 OPTIMIZATION: Compact dispatch via sortedCells indirection (binding 9).
+//   Dispatch exactly colorCount threads per color level.
+// P2 OPTIMIZATION: Separated bwdUVal buffer (binding 10, pure float).
+//   Eliminates intBitsToFloat hack from P1's mixed bwdMeta buffer.
+//
+// Bindings (11-binding DSL):
+//   0-5: same as P1 (lower, diag, upper, addr, cellColor, vec)
+//   6: fwdRowPtr[]      — forward row pointers               (RO, unused here)
+//   7: fwdColL[]        — forward packed data                (RO, unused here)
+//   8: bwdRowPtrCol[]   — {bwdRowPtr[n+1], bwdColIdx[Nz]}   (RO, int32 only)
+//  10: bwdUVal[]         — U coefficients                    (RO, float)
+//   9: sortedCells[]    — color-sorted cell indices          [n] (RO, uint)
+//
+// Push constants (16 bytes):
+//   uint currentColor    — which color level to process
+//   uint n               — total number of cells
+//   uint colorStart      — start offset in sortedCells for this color
+//   uint colorCount      — number of cells in this color
+
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConst {
+    uint currentColor;
+    uint n;
+    uint colorStart;
+    uint colorCount;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufLower { float lowerVals[]; };
+layout(set = 0, binding = 1) readonly buffer BufDiag  { float diagVal[]; };
+layout(set = 0, binding = 2) readonly buffer BufUpper { float upperVals[]; };
+layout(set = 0, binding = 3) readonly buffer BufAddr  { int addr[]; };
+layout(set = 0, binding = 4) readonly buffer BufColor { uint cellColor[]; };
+layout(set = 0, binding = 5) buffer BufVec { float v[]; };
+
+// P1: CSR bindings (fwd unused in bwd pass, but must be present in DSL)
+layout(set = 0, binding = 6) readonly buffer BufFwdRP { int fwdRowPtr_[]; };
+layout(set = 0, binding = 7) readonly buffer BufFwdCL{ float fwdColL_[]; };
+
+// P2: bwd data — separated into pure int32 and pure float buffers
+// Binding 8: [bwdRowPtr(n+1 int32) | bwdColIdx(Nz int32)]
+layout(set = 0, binding = 8) readonly buffer BufBwdInt { int bwdIntData[]; };
+
+// Binding 10: bwdUVal[Nz] — pure float, no bit-casting needed
+layout(set = 0, binding = 10) readonly buffer BufBwdUVal { float bwdUVal[]; };
+
+// P2: Sorted cell index array for compact dispatch
+layout(set = 0, binding = 9) readonly buffer BufSortedCells { uint sortedCells[]; };
+
+void main()
+{
+    // P2: Compact dispatch — indirect cell lookup via sortedCells
+    uint localIdx = gl_GlobalInvocationID.x;
+    if (localIdx >= pc.colorCount) return;
+    uint i = sortedCells[pc.colorStart + localIdx];
+
+    // P1+P2: CSR backward row traversal — O(degree), pure float access
+    float sumU = 0.0f;
+    int start = bwdIntData[int(i)];
+    int end   = bwdIntData[int(i + 1)];
+
+    for (int p = start; p < end; p++)
+    {
+        int col = bwdIntData[pc.n + 1 + uint(p)];       // bwdColIdx[p] (after rowPtr)
+        float uv = bwdUVal[uint(p)];                     // direct float read!
+        sumU += uv * v[uint(col)];
+    }
+
+    float diagi = diagVal[i];
+    v[i] = (abs(diagi) > 1e-12f) ? ((v[i] - sumU) / diagi) : (v[i] - sumU);
+}

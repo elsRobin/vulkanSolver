@@ -1,0 +1,95 @@
+// test_dot.comp — Minimal reduction test
+// Computes dot = sum(p[i] * r[i]) for i=0..255
+// Writes dot to dotRes[0]
+
+#version 450
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint nCells;
+    uint maxIter;
+    uint minIter;
+    uint nWg;
+    float tolerance;
+    float relTolerance;
+    float diagMin;
+    float normFactor;
+} pc;
+
+layout(binding = 5, std430) buffer PBuf { float p[]; };
+layout(binding = 3, std430) buffer RBuf  { float r[]; };
+layout(binding = 12, std430) coherent buffer DotPartBuf { float dotPart[]; };
+layout(binding = 13, std430) coherent buffer DotResBuf  { float dotRes[]; };
+layout(binding = 14, std430) coherent volatile buffer ACtrBuf { uint ac[]; };
+layout(binding = 15, std430) buffer InfoBuf {
+    uint info_iter;
+    uint info_conv;
+    float info_resid;
+    float info_ratio;
+};
+
+shared float sShm[256];
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint i   = gl_GlobalInvocationID.x;
+    uint n   = pc.nCells;
+    uint totalThreads = pc.nWg * 256u;
+
+    // Each thread: dot += p[i] * r[i]
+    float localSum = 0.0f;
+    for (uint idx = i; idx < n; idx += totalThreads) {
+        localSum += p[idx] * r[idx];
+    }
+    sShm[lid] = localSum;
+    barrier();
+
+    // Tree reduction
+    if (lid < 128u) { sShm[lid] += sShm[lid + 128]; } barrier();
+    if (lid < 64u)  { sShm[lid] += sShm[lid + 64];  } barrier();
+    if (lid < 32u)  { sShm[lid] += sShm[lid + 32];  } barrier();
+    if (lid < 16u)  { sShm[lid] += sShm[lid + 16];  } barrier();
+    if (lid < 8u)   { sShm[lid] += sShm[lid + 8];   } barrier();
+    if (lid < 4u)   { sShm[lid] += sShm[lid + 4];   } barrier();
+    if (lid < 2u)   { sShm[lid] += sShm[lid + 2];   } barrier();
+    if (lid < 1u)   { sShm[lid] += sShm[lid + 1];   } barrier();
+
+    if (lid == 0u) {
+        dotPart[gid] = sShm[0];
+    }
+    barrier();
+
+    // Cross-workgroup final reduction
+    if (pc.nWg == 1u) {
+        if (lid == 0u) {
+            dotRes[0] = dotPart[0];
+            info_resid = 9999.0f;  // marker: this point reached
+        }
+        barrier();
+    } else {
+        if (lid == 0u) {
+            uint newVal = atomicAdd(ac[0], 1u);
+            if (newVal == pc.nWg - 1u) {
+                float total = 0.0f;
+                for (uint k = 0u; k < pc.nWg; k++) {
+                    total += dotPart[k];
+                }
+                dotRes[0] = total;
+                memoryBarrier();
+                groupMemoryBarrier();
+                atomicExchange(ac[0], 0u);
+            }
+        }
+        if (lid == 0u) {
+            for (uint spin = 0u; spin < 1000000u; spin++) {
+                if (dotRes[0] != 0.0f || ac[0] == 0u) break;
+            }
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        info_iter = 1u;  // marker: main body reached
+    }
+}

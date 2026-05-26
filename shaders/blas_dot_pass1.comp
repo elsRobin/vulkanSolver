@@ -1,0 +1,47 @@
+// blas_dot_pass1.comp — 点积第一趟：每个 workgroup 输出一个部分和
+// Workgroup size: 256
+// Push constants: n
+// Binding 0: x[], Binding 1: y[], Binding 2: outPartial[] (size = nWorkgroups)
+// 使用 shared memory 做 workgroup 内归约
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;
+} pc;
+
+layout(binding = 0, set = 0) readonly  buffer BufX { float x[]; };
+layout(binding = 1, set = 0) readonly  buffer BufY { float y[]; };
+layout(binding = 2, set = 0) writeonly buffer BufOut { float outPartial[]; };
+
+shared float sdata[256];
+
+void main() {
+    uint tid   = gl_LocalInvocationID.x;
+    uint gid   = gl_WorkGroupID.x;
+    uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    uint i     = gl_GlobalInvocationID.x;
+
+    // 归约：每个线程累加多个元素（处理 n > nThreads 的情况）
+    float sum = 0.0;
+    for (uint idx = i; idx < pc.n; idx += stride) {
+        sum += x[idx] * y[idx];
+    }
+    sdata[tid] = sum;
+    barrier();
+
+    // Workgroup 内归约（二叉树）
+    for (uint s = 256 / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    // 写入部分和
+    if (tid == 0) {
+        outPartial[gid] = sdata[0];
+    }
+}

@@ -1,0 +1,30 @@
+#version 450
+// fieldops_update_u_vec3.comp — U = HbyA - rAU * gradP  (per-component vector)
+// U[i] = HbyA[i] - rAU[i] * gradP[i]   (vec3 per cell)
+// rAU is scalar (1 float/cell), HbyA/gradP/U are vec3 (3 floats/cell)
+// Elementwise, 1 thread per cell, fully parallel
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;   // number of cells
+} pc;
+
+layout(binding = 0, std430) readonly buffer BufHbyA  { float HbyA[]; };   // nCells*3
+layout(binding = 1, std430) readonly buffer BufRAU   { float rAU[]; };    // nCells (scalar)
+layout(binding = 2, std430) readonly buffer BufGradP { float gradP[]; };   // nCells*3
+layout(binding = 3, std430) writeonly buffer BufU    { float U[]; };      // nCells*3
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    float rau = rAU[i];
+    float gpx = gradP[i * 3u];
+    float gpy = gradP[i * 3u + 1u];
+    float gpz = gradP[i * 3u + 2u];
+
+    U[i * 3u]     = HbyA[i * 3u]     - rau * gpx;
+    U[i * 3u + 1u] = HbyA[i * 3u + 1u] - rau * gpy;
+    U[i * 3u + 2u] = HbyA[i * 3u + 2u] - rau * gpz;
+}

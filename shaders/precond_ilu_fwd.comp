@@ -1,0 +1,68 @@
+// precond_ilu_fwd.comp — Multi-color ILU(0) Forward Substitution (P2 Optimized)
+//
+// Solves L * y = x where L is the lower-triangular part of the ILU(0) factor.
+// L has unit diagonal (implicit), so for each cell i:
+//   y[i] = x[i] - sum( L[i][j] * y[j] )  over all neighbours j where i owns face
+//
+// P1 OPTIMIZATION: CSR row-format traversal instead of O(nFaces) full scan.
+// P2 OPTIMIZATION: Compact dispatch via sortedCells indirection (binding 9).
+//   Instead of dispatching n threads and filtering by color, we dispatch
+//   exactly colorCount threads that map to cells through sortedCells[].
+//   This eliminates wasted threads (~50% for 2-color 2D Poisson).
+//
+// Bindings (10-binding DSL):
+//   0-8: same as P1 (see precond_ilu_fwd.comp comments)
+//   9: sortedCells[]    — color-sorted cell indices          [n] (RO, uint)
+//
+// Push constants (16 bytes):
+//   uint currentColor    — which color level to process
+//   uint n               — total number of cells
+//   uint colorStart      — start offset in sortedCells for this color
+//   uint colorCount      — number of cells in this color
+
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConst {
+    uint currentColor;
+    uint n;
+    uint colorStart;
+    uint colorCount;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufLower { float lowerVals[]; };
+layout(set = 0, binding = 1) readonly buffer BufDiag  { float diagVal[]; };
+layout(set = 0, binding = 2) readonly buffer BufUpper { float upperVals[]; };
+layout(set = 0, binding = 3) readonly buffer BufAddr  { int addr[]; };
+layout(set = 0, binding = 4) readonly buffer BufColor { uint cellColor[]; };
+layout(set = 0, binding = 5) buffer BufVec { float v[]; };
+
+// P1: CSR row format for O(degree) traversal
+layout(set = 0, binding = 6) readonly buffer BufFwdRowPtr { int fwdRowPtr[]; };
+layout(set = 0, binding = 7) readonly buffer BufFwdColL   { float colLData[]; };  // packed {colIdx, lVal}
+layout(set = 0, binding = 8) readonly buffer BufBwdMeta  { int bwdData[]; };     // unused in fwd
+
+// P2: Sorted cell index array for compact dispatch
+layout(set = 0, binding = 9) readonly buffer BufSortedCells { uint sortedCells[]; };
+
+void main()
+{
+    // P2: Compact dispatch — this thread handles one cell from current color
+    uint localIdx = gl_GlobalInvocationID.x;
+    if (localIdx >= pc.colorCount) return;
+    uint i = sortedCells[pc.colorStart + localIdx];
+
+    // P1: CSR row traversal — O(degree) instead of O(nFaces)
+    float sumL = 0.0f;
+    int start = fwdRowPtr[i];
+    int end   = fwdRowPtr[i + 1];
+    for (int p = start; p < end; p++)
+    {
+        int col = floatBitsToInt(colLData[2 * uint(p)]);
+        float lv = colLData[2 * uint(p) + 1];
+        sumL += lv * v[uint(col)];
+    }
+
+    // Write result (in-place overwrite: x -> y)
+    v[i] = v[i] - sumL;
+}

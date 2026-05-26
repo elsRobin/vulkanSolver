@@ -1,0 +1,80 @@
+// precond_block_bwd.comp — Block-Diagonal Preconditioner: Backward Substitution
+//
+// Solves  U * z_block = y_block  for each block independently.
+// This is the second pass: after forward sub (L\x), we solve U\(L\x).
+//
+// Layout:
+//   - bufBlockLU: packed LU factors (same as forward pass).
+//                 lu[i * bs + j] = L[i][j]  for j < i  (lower)
+//                 lu[i * bs + j] = U[i][j]  for j >= i (upper, incl. diagonal)
+//
+//   - bufY: in/out vector — input is L\x (from forward pass),
+//            output is U\(L\x) = M^{-1} * x
+//
+//   - bufUnused: placeholder binding 2 to match the 3-binding DSL shared
+//                with the forward pass. Not accessed.
+//
+// Dispatch: nBlocks workgroups, local_size_x = 1
+
+#version 450
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform PushConst {
+    uint nBlocks;
+    uint blockSize;
+    uint n;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufBlockLU {
+    float lu[];
+};
+
+// y: input = L\x, output = U\(L\x)  (overwritten in-place)
+layout(set = 0, binding = 1) buffer BufY {
+    float y[];
+};
+
+// binding 2: unused placeholder — present to match shared 3-binding DSL
+layout(set = 0, binding = 2) readonly buffer BufUnused {
+    float _unused[];
+};
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.nBlocks) return;
+
+    uint bs = pc.blockSize;
+    uint luOffset = b * bs * bs;
+    uint vecOffset = b * bs;
+
+    uint actualBs = bs;
+    if (vecOffset + bs > pc.n) {
+        actualBs = pc.n - vecOffset;
+    }
+
+    // Backward substitution: solve U * z = y_block
+    // U stored in upper triangle (row-major), including diagonal
+    // lu[i * bs + j] = U[i][j]  for j >= i
+    // z[i] = (y[i] - sum_{j=i+1}^{bs-1} U[i][j] * z[j]) / U[i][i]
+    // Traverse from i = actualBs-1 downto 0
+
+    for (int i = int(actualBs) - 1; i >= 0; i--) {
+        float val = y[vecOffset + uint(i)];
+
+        // Subtract known z values: val -= sum_{j=i+1}^{actualBs-1} U[i][j] * y[j]
+        for (uint j = uint(i) + 1; j < actualBs; j++) {
+            val -= lu[luOffset + uint(i) * bs + j] * y[vecOffset + j];
+        }
+
+        // Divide by U[i][i]
+        float uii = lu[luOffset + uint(i) * bs + uint(i)];
+        // Near-zero diagonal protection
+        if (abs(uii) > 1e-12f) {
+            val /= uii;
+        }
+        // else: identity fallback (val unchanged)
+
+        y[vecOffset + uint(i)] = val;
+    }
+}

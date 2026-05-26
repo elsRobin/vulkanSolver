@@ -1,0 +1,55 @@
+// blas_dot_pass2_multi.comp
+// Dot product pass 2 — multi-dot variant
+// Dispatches 4 workgroups; each WG reduces one dot product.
+// Used in multi-dispatch PBiCG: 4 dots per BiCGStab iteration
+//   dot[0] = <r_tilde, r>,  dot[1] = <r_tilde, v>,
+//   dot[2] = <t, s>,        dot[3] = <t, t>
+//
+// Workgroup size: 256
+// Push constants: { uint nPartial; }  (partial sums per dot = nWg)
+// Binding 0: dotPartBuf[]  (readonly)  — layout: [dot0_partials | dot1_partials | dot2_partials | dot3_partials]
+// Binding 1: dotResults[]  (writeonly) — dotResults[dotIdx] = final sum
+//
+// dispatch: (4, 1, 1)
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint nPartial; // number of partial sums per dot ( = nWg used in pass1 )
+} pc;
+
+layout(binding = 0, set = 0) readonly  buffer BufPart  { float dotPart[]; };
+layout(binding = 1, set = 0) writeonly buffer BufRes   { float dotResults[]; };
+
+shared float sdata[256];
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint dotIdx = gl_WorkGroupID.x;  // which dot product this WG handles (0..3)
+    uint base   = dotIdx * pc.nPartial; // start offset into dotPartBuf
+
+    // Each thread accumulates a portion of this dot's partials
+    float sum = 0.0;
+    for (uint i = tid; i < pc.nPartial; i += 256u) {
+        sum += dotPart[base + i];
+    }
+    sdata[tid] = sum;
+    barrier();
+
+    // Binary tree reduction within workgroup
+    if (tid < 128u) { sdata[tid] += sdata[tid + 128]; } barrier();
+    if (tid < 64u)  { sdata[tid] += sdata[tid + 64];  } barrier();
+    if (tid < 32u)  { sdata[tid] += sdata[tid + 32];  } barrier();
+    if (tid < 16u)  { sdata[tid] += sdata[tid + 16];  } barrier();
+    if (tid < 8u)   { sdata[tid] += sdata[tid + 8];   } barrier();
+    if (tid < 4u)   { sdata[tid] += sdata[tid + 4];   } barrier();
+    if (tid < 2u)   { sdata[tid] += sdata[tid + 2];   } barrier();
+    if (tid < 1u)   { sdata[tid] += sdata[tid + 1];   } barrier();
+
+    // Write final result for this dot
+    if (tid == 0u) {
+        dotResults[dotIdx] = sdata[0];
+    }
+}

@@ -1,0 +1,39 @@
+#version 450
+// fieldops_grad_scatter.comp — fvc::grad (Gauss) scatter phase
+// For each internal face f in current color group:
+//   grad[owner[f]]   += Sf[f] * phiFace[f]
+//   grad[neighbour[f]] -= Sf[f] * phiFace[f]
+//
+// Dispatched per color group to avoid race conditions.
+// The output grad buffer must be zeroed before the first color group dispatch.
+// Sf is the face area magnitude (scalar approximation).
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0, std430) readonly buffer BufSf      { float Sf[]; };
+layout(binding = 1, std430) readonly buffer BufPhiF    { float phiF[]; };
+layout(binding = 2, std430) buffer       BufGrad     { float grad[]; };
+layout(binding = 3, std430) readonly buffer BufOwner   { int   owner[]; };
+layout(binding = 4, std430) readonly buffer BufNeigh   { int   neighbour[]; };
+layout(binding = 5, std430) readonly buffer BufFaceIdx { int faceIdx[]; };
+
+// Uniform buffer: number of faces in current color group
+layout(binding = 6, std140) uniform UBO {
+    int nFacesThisColor;
+    int _pad;
+};
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (uint(nFacesThisColor) <= 0u || tid >= uint(nFacesThisColor)) return;
+
+    int f = faceIdx[tid];
+    int o = owner[f];
+    int n = neighbour[f];
+
+    float sfx = Sf[f];
+    float pf  = phiF[f];
+
+    grad[o] += sfx * pf;
+    grad[n] -= sfx * pf;
+}

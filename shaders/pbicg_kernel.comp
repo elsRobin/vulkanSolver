@@ -1,0 +1,665 @@
+// pbicg_kernel.comp — Single-Dispatch GPU BiCGStab Solver
+//
+// Runs the entire BiCGStab loop on GPU in a SINGLE dispatch.
+//
+// Algorithm (BiCGStab for non-symmetric systems):
+//   r = b - A*x
+//   r_tilde = r              (fixed throughout — NEVER updated)
+//   rho = 1, alpha = 1, omega = 1
+//   v = 0, p = 0
+//   Loop:
+//     rho_new = <r_tilde, r>
+//     beta = (rho_new/rho)*(alpha/omega)
+//     p = r + beta*(p - omega*v)
+//     p_hat = M^{-1} * p
+//     v = A * p_hat
+//     alpha = rho_new / <r_tilde, v>
+//     s = r - alpha*v
+//     s_hat = M^{-1} * s
+//     t = A * s_hat
+//     omega = <t, s> / <t, t>
+//     x = x + alpha*p_hat + omega*s_hat
+//     r = s - omega*t
+//     check convergence
+//     rho = rho_new
+//
+// Buffer bindings (18 total):
+//   0:  psi[]          (readwrite) — solution vector x
+//   1:  source[]       (readonly)  — RHS vector b
+//   2:  diag[]         (readonly)  — diagonal of A (for preconditioner)
+//   3:  r[]            (readwrite) — residual
+//   4:  r_tilde[]      (readwrite) — fixed shadow residual (set once, never modified)
+//   5:  p[]            (readwrite) — search direction (NOT modified by precondition)
+//   6:  v[]            (readwrite) — A * p_hat
+//   7:  s[]            (readwrite) — s = r - alpha*v (NOT modified by precondition)
+//   8:  t[]            (readwrite) — A * s_hat
+//   9:  csr_rowPtr[]   (readonly)  — CSR row pointers (nCells+1)
+//   10: csr_colIdx[]   (readonly)  — CSR column indices
+//   11: csr_values[]   (readonly)  — CSR nonzero values
+//   12: dotPart[]      (readwrite) — partial sums for dot product (reused for all dots)
+//   13: dotRes[]       (readwrite) — scalar dot result (reused for all dots)
+//   14: ac[]           (readwrite) — atomic counters (4 uints: [0]=reduce arrival, [1]=reduce ready, [2]=barrier arrival, [3]=barrier signal)
+//   15: info[]         (readwrite) — {iterations, converged, resid, ratio, ...}
+//   16: p_hat[]        (readwrite) — preconditioned p
+//   17: s_hat[]        (readwrite) — preconditioned s
+//
+// Push constants (32 bytes):
+//   nCells, maxIter, minIter, nWg, tolerance, relTolerance, diagMin, normFactor
+//
+// Workgroup size: 256
+//
+// NOTE on SpMV input routing:
+//   inline_spmv can read its input from EITHER p[] or s[] (via inputFlag):
+//     inputFlag = 0 → reads from p[]  (for v = A*p_hat)
+//     inputFlag = 1 → reads from s[]  (for t = A*s_hat)
+//   This avoids any need to overwrite p[] with s_hat data, keeping p_hat
+//   intact for the solution update psi += alpha*p_hat + omega*s_hat.
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+// ============================================================
+// Push Constants
+// ============================================================
+layout(push_constant) uniform PushConst {
+    uint  nCells;
+    uint  maxIterations;
+    uint  minIterations;
+    uint  nWg;
+    float tolerance;
+    float relTolerance;
+    float diagMin;
+    float normFactor;
+} pc;
+
+// ============================================================
+// Buffer Bindings (16 total)
+// ============================================================
+layout(binding = 0,  std430) coherent buffer         PsiBuf    { float psi[]; };
+layout(binding = 1,  std430) readonly buffer SourceBuf { float source[]; };
+layout(binding = 2,  std430) readonly buffer DiagBuf   { float diag[]; };
+layout(binding = 3,  std430) coherent buffer         RBuf      { float r[]; };
+layout(binding = 4,  std430) coherent buffer         RtBuf     { float r_tilde[]; };
+layout(binding = 5,  std430) coherent buffer         PBuf      { float p[]; };
+layout(binding = 6,  std430) coherent buffer         VBuf      { float v[]; };
+layout(binding = 7,  std430) coherent buffer         SBuf      { float s[]; };
+layout(binding = 8,  std430) coherent buffer         TBuf      { float t[]; };
+layout(binding = 9,  std430) readonly buffer RowPtrBuf { int rowPtr[]; };
+layout(binding = 10, std430) readonly buffer ColIdxBuf { int colIdx[]; };
+layout(binding = 11, std430) readonly buffer ValuesBuf { float csrVals[]; };
+layout(binding = 12, std430) coherent buffer         DotPartBuf { float dotPart[]; };
+layout(binding = 13, std430) coherent buffer         DotResBuf  { float dotRes[]; };
+layout(binding = 14, std430) coherent volatile buffer ACtrBuf    { uint ac[]; };
+layout(binding = 16, std430) coherent buffer         PHatBuf   { float p_hat[]; };
+layout(binding = 17, std430) coherent buffer         SHatBuf   { float s_hat[]; };
+// Debug scalar trace buffer (binding 15, extended layout):
+//   [0]: uint info_iter
+//   [1]: uint info_conv
+//   [2]: float info_resid
+//   [3]: float info_ratio
+//   [4..9]:   float last-iter trace (rhoNew, beta, alpha, denomAlpha, omega, finalResid)
+//   [10..15]:  float iter-0 trace
+//   [16..21]:  float iter-1 trace
+//   [22..29]:  float SpMV diagnostics (v[0], v[1], v[n-2], v[n-1], phat[0], phat[1], phat[n-2], phat[n-1])
+layout(binding = 15, std430) buffer         InfoBuf    {
+    uint  info_iter;
+    uint  info_conv;
+    float info_resid;
+    float info_ratio;
+    // Last iteration trace
+    float dbg_rhoNew;
+    float dbg_beta;
+    float dbg_alpha;
+    float dbg_denomAlpha;
+    float dbg_omega;
+    float dbg_finalResid;
+    // Iter 0 trace
+    float d0_rhoNew;
+    float d0_beta;
+    float d0_alpha;
+    float d0_denomAlpha;
+    float d0_omega;
+    float d0_finalResid;
+    // Iter 1 trace
+    float d1_rhoNew;
+    float d1_beta;
+    float d1_alpha;
+    float d1_denomAlpha;
+    float d1_omega;
+    float d1_finalResid;
+    // SpMV diagnostics (recorded once in iter-0 before reduce)
+    float diag_v0, diag_v1, diag_v254, diag_v255;
+    float diag_vN1, diag_ph0, diag_ph1, diag_phN1;
+};
+
+// ============================================================
+// Shared Memory
+// ============================================================
+shared float sShm[256];
+
+// ============================================================
+// Inline CSR SpMV:
+//   inputFlag = 0 → reads from p_hat[] (for v = A*p_hat)
+//   inputFlag = 1 → reads from s_hat[] (for t = A*s_hat)
+//   targetFlag = 0 → writes to v[]
+//   targetFlag = 1 → writes to t[]
+// ============================================================
+void inline_spmv(uint n, uint inputFlag, uint targetFlag) {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+
+    float sum = 0.0;
+    for (int j = rowPtr[i]; j < rowPtr[i + 1]; j++) {
+        float xj = (inputFlag == 0u) ? p_hat[colIdx[j]] : s_hat[colIdx[j]];
+        sum += csrVals[j] * xj;
+    }
+
+    if (targetFlag == 0u) {
+        v[i] = sum;
+    } else {
+        t[i] = sum;
+    }
+}
+
+// ============================================================
+// Inline Diagonal Preconditioner (out-of-place):
+//   targetFlag = 0 → p_hat[i] = p[i] / diag[i]
+//   targetFlag = 1 → s_hat[i] = s[i] / diag[i]
+// ============================================================
+void inline_precond(uint n, uint targetFlag) {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    float d = diag[i];
+    float val;
+    if (targetFlag == 0u) {
+        val = p[i];
+    } else {
+        val = s[i];
+    }
+    if (abs(d) >= pc.diagMin) {
+        val = val / d;
+    }
+    if (targetFlag == 0u) {
+        p_hat[i] = val;
+    } else {
+        s_hat[i] = val;
+    }
+}
+
+// ============================================================
+// Dot product: dotRes[0] = <a, b>
+//   mode = 0: <r_tilde, r>
+//   mode = 1: <r_tilde, v>
+//   mode = 2: <t, s>   (s is original, unmodified by precondition)
+//   mode = 3: <t, t>
+//
+// STRATEGY: For nWg=1 (single workgroup, N<=256), each thread
+// computes its partial sum, then a tree reduction in shared memory
+// gives the total. The lid==0 thread writes dotRes[0] directly.
+//
+// For multi-workgroup: use the atomic counter to have the LAST
+// workgroup sum up all dotPart[] entries and write dotRes[0].
+//
+// CRITICAL: ac[0] = arrival counter, ac[1] = dotReady flag
+// The LAST workgroup resets ac[0] to 0 and sets ac[1] to 1.
+// Other workgroups spin-wait on ac[1] != 0.
+// ============================================================
+void reduce_dot(uint n, uint mode) {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint i   = gl_GlobalInvocationID.x;
+    uint totalThreads = pc.nWg * 256u;
+
+    // NOTE: We do NOT reset ac[] here - the LAST workgroup will reset
+    // ac[0] after completing the reduction. This avoids race conditions
+    // where a slow workgroup from the PREVIOUS reduce_dot call might
+    // still be spinning when we reset ac[1] to 0.
+
+    // Each thread: interleaved access for memory coalescing
+    float localSum = 0.0;
+    if (mode == 0u) {
+        for (uint idx = i; idx < n; idx += totalThreads) {
+            localSum += r_tilde[idx] * r[idx];
+        }
+    } else if (mode == 1u) {
+        for (uint idx = i; idx < n; idx += totalThreads) {
+            localSum += r_tilde[idx] * v[idx];
+        }
+    } else if (mode == 2u) {
+        for (uint idx = i; idx < n; idx += totalThreads) {
+            localSum += t[idx] * s[idx];
+        }
+    } else {
+        for (uint idx = i; idx < n; idx += totalThreads) {
+            localSum += t[idx] * t[idx];
+        }
+    }
+    sShm[lid] = localSum;
+    barrier();
+
+    // Binary tree reduction (256 → 1)
+    if (lid < 128u) { sShm[lid] += sShm[lid + 128]; } barrier();
+    if (lid < 64u)  { sShm[lid] += sShm[lid + 64];  } barrier();
+    if (lid < 32u)  { sShm[lid] += sShm[lid + 32];  } barrier();
+    if (lid < 16u)  { sShm[lid] += sShm[lid + 16];  } barrier();
+    if (lid < 8u)   { sShm[lid] += sShm[lid + 8];   } barrier();
+    if (lid < 4u)   { sShm[lid] += sShm[lid + 4];   } barrier();
+    if (lid < 2u)   { sShm[lid] += sShm[lid + 2];   } barrier();
+    if (lid < 1u)   { sShm[lid] += sShm[lid + 1];   } barrier();
+
+    // Write per-WG partial sum
+    if (lid == 0u) {
+        dotPart[gid] = sShm[0];
+    }
+    memoryBarrierBuffer();  // ensure dotPart write is visible before barrier
+    barrier();
+
+    // Cross-workgroup final reduction
+    if (pc.nWg == 1u) {
+        // Single workgroup: lid==0 writes directly
+        if (lid == 0u) {
+            dotRes[0] = dotPart[0];
+        }
+        memoryBarrierBuffer();  // ensure dotRes[0] write is visible to all invocations
+        barrier();  // sync within this WG
+    } else {
+        // Multi-workgroup: last WG sums dotPart[]
+        if (lid == 0u) {
+            uint newVal = atomicAdd(ac[0], 1u);
+            if (newVal == pc.nWg - 1u) {
+                // This IS the last WG — sum all partials
+                float total = 0.0;
+                for (uint k = 0u; k < pc.nWg; k++) {
+                    total += dotPart[k];
+                }
+                dotRes[0] = total;
+                memoryBarrier();
+                groupMemoryBarrier();
+                atomicExchange(ac[1], 1u);  // signal dotReady FIRST
+                memoryBarrier();
+                atomicExchange(ac[0], 0u);  // THEN reset arrival counter
+            }
+        }
+        // Spin-wait for final result: poll dotReady flag (ac[1])
+        if (lid == 0u) {
+            for (uint spin = 0u; spin < 1000000u; spin++) {
+                uint ready = atomicAdd(ac[1], 0u);
+                if (ready != 0u) break;
+            }
+            // Reset dotReady for next reduce call
+            atomicExchange(ac[1], 0u);
+        }
+        barrier();  // sync within this WG
+    }
+}
+
+// ============================================================
+// Residual norm: dotRes[0] = sqrt(sum(r[i]^2))  (L2 norm, matches CPU)
+// ============================================================
+void reduce_residual(uint n) {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint i   = gl_GlobalInvocationID.x;
+    uint totalThreads = pc.nWg * 256u;
+
+    // NOTE: We do NOT reset ac[] here - see reduce_dot for explanation
+
+    float localSum = 0.0;
+    for (uint idx = i; idx < n; idx += totalThreads) {
+        localSum += r[idx] * r[idx];  // L2 norm: sum of squares
+    }
+    sShm[lid] = localSum;
+    barrier();
+
+    if (lid < 128u) { sShm[lid] += sShm[lid + 128]; } barrier();
+    if (lid < 64u)  { sShm[lid] += sShm[lid + 64];  } barrier();
+    if (lid < 32u)  { sShm[lid] += sShm[lid + 32];  } barrier();
+    if (lid < 16u)  { sShm[lid] += sShm[lid + 16];  } barrier();
+    if (lid < 8u)   { sShm[lid] += sShm[lid + 8];   } barrier();
+    if (lid < 4u)   { sShm[lid] += sShm[lid + 4];   } barrier();
+    if (lid < 2u)   { sShm[lid] += sShm[lid + 2];   } barrier();
+    if (lid < 1u)   { sShm[lid] += sShm[lid + 1];   } barrier();
+
+    if (lid == 0u) {
+        dotPart[gid] = sShm[0];
+    }
+    memoryBarrierBuffer();  // ensure dotPart write is visible
+    barrier();
+
+    // Cross-workgroup final reduction
+    if (pc.nWg == 1u) {
+        if (lid == 0u) {
+            dotRes[0] = dotPart[0];
+        }
+        memoryBarrierBuffer();  // ensure dotRes[0] is visible to all invocations
+        barrier();  // sync within this WG
+    } else {
+        if (lid == 0u) {
+            uint newVal = atomicAdd(ac[0], 1u);
+            if (newVal == pc.nWg - 1u) {
+                float total = 0.0;
+                for (uint k = 0u; k < pc.nWg; k++) {
+                    total += dotPart[k];
+                }
+                dotRes[0] = total;
+                memoryBarrier();
+                groupMemoryBarrier();
+                atomicExchange(ac[1], 1u);  // signal dotReady FIRST
+                memoryBarrier();
+                atomicExchange(ac[0], 0u);  // THEN reset arrival counter
+            }
+        }
+        if (lid == 0u) {
+            for (uint spin = 0u; spin < 1000000u; spin++) {
+                uint ready = atomicAdd(ac[1], 0u);
+                if (ready != 0u) break;
+            }
+            // Reset dotReady for next reduce call
+            atomicExchange(ac[1], 0u);
+        }
+        barrier();
+    }
+}
+
+// ============================================================
+// Global Barrier — Cross-Workgroup Synchronization (Two-Phase)
+//
+// Ensures all workgroups complete the current step before any
+// proceeds to the next. Uses ac[2]/ac[3] (independent of
+// reduce_dot's ac[0]/ac[1]).
+//
+// TWO-PHASE Protocol (fixes "last WG resets signal too early" bug):
+//   Phase 1 — Arrival:
+//     1. Each WG lid==0: atomicAdd(ac[2], 1)
+//     2. Last WG (arrival == nWg-1): memoryBarrierBuffer,
+//        then set ac[3]=1 (signal)
+//     3. ALL WGs spin-wait on ac[3]!=0 (not just lid==0 —
+//        use sShm[0] as WG-local flag to avoid over-polling)
+//     4. After seeing signal: lid==0 writes sShm[0]=1, ALL
+//        threads hit barrier()
+//
+//   Phase 2 — Acknowledgment:
+//     5. Each WG lid==0: atomicAdd(ac[2], 1)  (reuse as "seen" counter)
+//     6. Last WG (seen == nWg-1): reset ac[3]=0, ac[2]=0
+//     7. ALL threads: memoryBarrierBuffer + barrier()
+//
+// nWg=1: immediate return (zero overhead).
+//
+// CRITICAL: sShm[0] is used as WG-local signal mirror to avoid
+// every thread hammering the atomic counter in the spin-wait.
+// ============================================================
+void global_barrier() {
+    uint lid = gl_LocalInvocationID.x;
+
+    // Single workgroup: barrier() already guarantees visibility
+    if (pc.nWg == 1u) return;
+
+    // =============================================
+    // Phase 1: Arrival — all WGs report in, last signals
+    //   ac[2]: arrival counter (0 → nWg-1), reset by last WG after barrier
+    //   ac[3]: signal flag (0 → 1 by last WG)
+    // =============================================
+    if (lid == 0u) {
+        uint newVal = atomicAdd(ac[2], 1u);
+        if (newVal == pc.nWg - 1u) {
+            // Last WG: flush SSBO writes, then signal
+            memoryBarrierBuffer();
+            atomicExchange(ac[3], 1u);
+        }
+        // ALL lid==0: spin until signal visible
+        for (uint spin = 0u; spin < 1000000u; spin++) {
+            if (atomicAdd(ac[3], 0u) != 0u) break;
+        }
+    }
+    // ALL threads: sync so non-lid==0 wait for lid==0 to finish spinning
+    barrier();
+
+    // =============================================
+    // Phase 2: Acknowledgment — all WGs confirm they saw the signal
+    //   Use ac[3] as ack counter (currently == 1 from Phase 1).
+    //   Each WG increments. Last WG resets everything.
+    //   Using ac[3] is safe because Phase 1 already set it to 1,
+    //   so we start counting from 1 and look for nWg.
+    // =============================================
+    if (lid == 0u) {
+        uint ackVal = atomicAdd(ac[3], 1u);
+        if (ackVal == pc.nWg) {
+            // Last WG to acknowledge: reset both counters
+            atomicExchange(ac[3], 0u);
+            atomicExchange(ac[2], 0u);
+        }
+    }
+    // ALL threads: flush SSBO to see other WGs' writes, then sync
+    barrier();
+    memoryBarrierBuffer();
+    barrier();
+}
+
+// ============================================================
+// MAIN — Full BiCGStab Loop
+// ============================================================
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n   = pc.nCells;
+
+    // ==========================================================
+    // Step 1: Compute initial residual r = b - A*psi
+    // ==========================================================
+    {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) p_hat[i] = psi[i];  // copy psi to p_hat for SpMV input
+    }
+    global_barrier();  // ensure p_hat visible to all WGs before SpMV
+    inline_spmv(n, 0u, 0u);  // v = A*psi (via p_hat)
+    barrier();
+    {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) r[i] = source[i] - v[i];
+    }
+    global_barrier();  // ensure r visible before r_tilde copy
+
+    // ==========================================================
+    // Step 2: Initialize r_tilde = r
+    // ==========================================================
+    {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) r_tilde[i] = r[i];
+    }
+    global_barrier();  // ensure r_tilde visible before reduce_dot reads it
+
+    // ==========================================================
+    // Step 2.5: Initialize p = 0, v = 0  (MUST match CPU reference!)
+    // Note: p will be overwritten at iteration 0 as p = r + beta*(p - omega*v) = r
+    // ==========================================================
+    {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) {
+            p[i] = 0.0;
+            v[i] = 0.0;
+        }
+    }
+    barrier();
+
+    // ==========================================================
+    // Step 3: Initial residual norm
+    // ==========================================================
+    reduce_residual(n);
+
+    float initResid = sqrt(dotRes[0]) / pc.normFactor;
+
+    if (lid == 0u) {
+        info_iter  = 0u;
+        info_conv  = (initResid < pc.tolerance) ? 1u : 0u;
+        info_resid = initResid;
+        info_ratio = dotRes[0];  // raw dotRes[0] at init
+        dbg_rhoNew   = r[0];
+        dbg_beta     = r[n - 1u];
+    }
+    barrier();
+
+    if (info_conv != 0u) return;
+
+    // ==========================================================
+    // Step 4: Initialize BiCGStab scalars
+    // ==========================================================
+    float rho   = 1.0;
+    float alpha = 1.0;
+    float omega = 1.0;
+    // p[] and v[] are already zero-ready (p was overwritten above,
+    // but the first iteration's beta = 0 so p = r which is correct)
+
+    // ==========================================================
+    // BiCGStab Iteration Loop
+    // ==========================================================
+    for (uint iter = 0u; iter < pc.maxIterations; iter++) {
+
+        // (a) rho_new = <r_tilde, r>
+        reduce_dot(n, 0u);
+        float rhoNew = dotRes[0];
+
+        // (b) beta = (rhoNew/rho) * (alpha/omega)
+        float beta = (rhoNew / rho) * (alpha / omega);
+
+        // (c) p = r + beta*(p - omega*v)
+        {
+            uint i = gl_GlobalInvocationID.x;
+            if (i < n) {
+                p[i] = r[i] + beta * (p[i] - omega * v[i]);
+            }
+        }
+        barrier();
+
+        // (d) Precondition p → p_hat (in-place)
+        inline_precond(n, 0u);
+        global_barrier();  // ensure p_hat visible before SpMV
+
+        // (e) v = A * p_hat  (input=p, output=v)
+        inline_spmv(n, 0u, 0u);
+        barrier();
+
+        // ★ Diagnostics: record v[] and p_hat[] samples for iter-0
+        if (iter == 0u && lid == 0u) {
+            diag_v0   = v[0];
+            diag_v1   = v[1];
+            diag_v254 = v[n - 3u];
+            diag_v255 = v[n - 2u];
+            diag_vN1  = v[n - 1u];
+            diag_ph0  = p_hat[0];
+            diag_ph1  = p_hat[1];
+            diag_phN1 = p_hat[n - 1u];
+        }
+        barrier();
+
+        // (f) alpha = rhoNew / <r_tilde, v>
+        reduce_dot(n, 1u);
+        float denomAlpha = dotRes[0];
+        if (abs(denomAlpha) < pc.normFactor * 1.0e-15) {
+            // Numerical breakdown: compute current residual before exiting
+            reduce_residual(n);
+            float curRes = sqrt(dotRes[0]) / pc.normFactor;
+            if (lid == 0u) {
+                info_iter  = iter + 1u;
+                info_conv  = (curRes < pc.tolerance) ? 1u : 0u;
+                info_resid = curRes;
+                info_ratio = curRes / (initResid + 1.0e-30);
+            }
+            barrier();
+            return;
+        }
+        alpha = rhoNew / denomAlpha;
+
+        // (g) s = r - alpha*v
+        {
+            uint i = gl_GlobalInvocationID.x;
+            if (i < n) {
+                s[i] = r[i] - alpha * v[i];
+            }
+        }
+        barrier();
+
+        // (h) Precondition s → s_hat (out-of-place to s_hat[])
+        inline_precond(n, 1u);
+        global_barrier();  // ensure s_hat visible before SpMV
+
+        // (i) t = A * s_hat  (input=s, output=t)
+        //     p[] still holds p_hat (untouched since step d)
+        inline_spmv(n, 1u, 1u);
+        barrier();
+
+        // (j) omega = <t, s_orig> / <t, t>  (s_orig = pre-precondition s)
+        reduce_dot(n, 2u);
+        float numOmega = dotRes[0];
+        reduce_dot(n, 3u);
+        float denomOmega = dotRes[0];
+        if (abs(denomOmega) < pc.normFactor * 1.0e-15) {
+            // Numerical breakdown: compute current residual before exiting
+            reduce_residual(n);
+            float curRes = sqrt(dotRes[0]) / pc.normFactor;
+            if (lid == 0u) {
+                info_iter  = iter + 1u;
+                info_conv  = (curRes < pc.tolerance) ? 1u : 0u;
+                info_resid = curRes;
+                info_ratio = curRes / (initResid + 1.0e-30);
+            }
+            barrier();
+            return;
+        }
+        omega = numOmega / denomOmega;
+
+        // (k) psi += alpha*p_hat + omega*s_hat
+        {
+            uint i = gl_GlobalInvocationID.x;
+            if (i < n) {
+                psi[i] += alpha * p_hat[i] + omega * s_hat[i];
+            }
+        }
+        barrier();
+
+        // (l) r = s - omega*t  (s is original, unmodified by precondition)
+        {
+            uint i = gl_GlobalInvocationID.x;
+            if (i < n) {
+                r[i] = s[i] - omega * t[i];
+            }
+        }
+        barrier();
+
+        // (m) Convergence check
+        reduce_residual(n);
+        float finalResid = sqrt(dotRes[0]) / pc.normFactor;
+        float ratio = finalResid / (initResid + 1.0e-30);
+
+        bool converged = false;
+        if (finalResid < pc.tolerance) converged = true;
+        if (iter >= pc.minIterations && ratio < pc.relTolerance) converged = true;
+
+        if (lid == 0u) {
+            info_iter  = iter + 1u;
+            info_conv  = converged ? 1u : 0u;
+            info_resid = finalResid;
+            info_ratio = ratio;
+            // ★ Diagnostic trace — write per-iteration scalars
+            dbg_rhoNew   = rhoNew;
+            dbg_beta     = beta;
+            dbg_alpha    = alpha;
+            dbg_denomAlpha = denomAlpha;
+            dbg_omega    = omega;
+            dbg_finalResid = finalResid;
+            // Per-iteration trace
+            if (iter == 0u) {
+                d0_rhoNew = rhoNew; d0_beta = beta; d0_alpha = alpha;
+                d0_denomAlpha = denomAlpha; d0_omega = omega; d0_finalResid = finalResid;
+            } else if (iter == 1u) {
+                d1_rhoNew = rhoNew; d1_beta = beta; d1_alpha = alpha;
+                d1_denomAlpha = denomAlpha; d1_omega = omega; d1_finalResid = finalResid;
+            }
+        }
+        barrier();
+
+        if (converged) return;
+
+        // (n) Update rho for next iteration
+        rho = rhoNew;
+    }
+}

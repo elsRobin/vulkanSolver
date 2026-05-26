@@ -1,0 +1,112 @@
+// assemble_cell.comp — Phase 5 Pass 2: Multi-Color Cell Diagonal Assembly
+//
+// GPU accumulates face contributions into cell diagonal entries.
+// Uses multi-color cell ordering so that cells of the same color are
+// non-adjacent — no two cells of the same color share a face.
+// This eliminates all atomic operations in Pass 2.
+//
+// Pass 2 Algorithm:
+//   For each cell i in current color group:
+//     diag[i] = 0
+//     For each face f owned by cell i:
+//       diag[i] += faceCoeff[f] * Sf[f]   // diffusion contribution
+//     (Note: boundary faces handled separately by vulkanHalo)
+//
+// Multi-color dispatch ensures:
+//   - No two cells processed in parallel share a face
+//   - No atomic operations needed
+//   - Deterministic results
+//
+// Bindings (8-binding DSL, renumbered after removing unused owner[]):
+//   0: faceCoeff[]   — face coefficient from Pass 1 [nInternalFaces] (RO)
+//   1: Sf[]          — face area magnitude per face [nFaces] (RO, optional)
+//   2: diag[]        — cell diagonal accumulator [nCells] (RW)
+//   3: diagInit[]    — base diagonal (e.g. from other terms) [nCells] (RO, optional)
+//   4: cellMap[]     — maps colorPos → actual cell index [nCells] (RO, int32)
+//   5: rowPtr[]      — CSR row pointers [nCells+1] (RO, int32)
+//   6: faces[]       — CSR column indices [nNonZeros] (RO, int32)
+//   7: (unused)
+//
+// Push constants (16 bytes):
+//   uint colorStart  — start offset in sortedCells for this color
+//   uint colorCount  — number of cells in this color group
+//   uint n           — total number of cells (for bounds check)
+//   uint pad         — alignment padding
+
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConst {
+    uint colorStart;
+    uint colorCount;
+    uint n;
+    uint pad;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufFaceCoeff { float faceCoeff[]; };
+layout(set = 0, binding = 1) readonly buffer BufSf { float Sf[]; };
+layout(set = 0, binding = 2) buffer BufDiag { float diag[]; };
+layout(set = 0, binding = 3) readonly buffer BufDiagInit { float diagInit[]; };
+
+layout(set = 0, binding = 4) readonly buffer BufCellMap { int cellMap[]; };
+
+// CSR format (optional — used if rowPtr/faces available)
+// For simplicity, we use owner-face iteration which matches OpenFOAM's lduMatrix layout.
+// rowPtr[i] gives the range [rowPtr[i] .. rowPtr[i+1]) in the faces[] array.
+
+layout(set = 0, binding = 5) readonly buffer BufRowPtr { int rowPtr[]; };
+layout(set = 0, binding = 6) readonly buffer BufFaces { int faces[]; };
+
+// Alternative: direct face-based accumulation (no CSR)
+// Each cell iterates over its faces via rowPtr/faces CSR format.
+// This matches the assemble_cell pattern: for cell i,
+// we iterate over all faces that contribute to diag[i].
+
+void main()
+{
+    uint localIdx = gl_GlobalInvocationID.x;
+    if (localIdx >= pc.colorCount) return;
+
+    uint colorPos = pc.colorStart + localIdx;
+
+    // Cell index via cellMap indirection:
+    // colorPos is a linear index within the concatenated color groups.
+    // cellMap[] maps colorPos → actual cell index needed for CSR rowPtr lookup.
+    // Without this indirection, rowPtr[cell] reads wrong rows for any cell
+    // whose index differs from its position in the color-sorted order.
+    uint cell = uint(cellMap[colorPos]);
+
+    // Zero-initialize diagonal accumulation
+    float sumDiag = 0.0f;
+
+    // Accumulate face contributions via CSR format:
+    // For cell 'cell', iterate over faces in [rowPtr[cell] .. rowPtr[cell+1])
+    int rowStart = rowPtr[cell];
+    int rowEnd = rowPtr[cell + 1];
+
+    for (int p = rowStart; p < rowEnd; p++)
+    {
+        int faceIdx = faces[p];
+
+        // Get face coefficient from Pass 1 result
+        float coeff = faceCoeff[uint(faceIdx)];
+
+        // Optional: multiply by face area (Sf) for geometric weighting
+        // For now, skip Sf weighting (coeff already includes it from Pass 1)
+        // float sf = Sf[uint(faceIdx)];
+        // sumDiag += coeff * sf;
+
+        sumDiag += coeff;
+    }
+
+    // Add base diagonal from other source terms (e.g. explicit diffusion contribution)
+    // diagInit is optional — if not provided, acts as 0
+    float baseDiag = 0.0f;
+    // Note: We don't have a null-check for diagInit in GLSL.
+    // Caller should zero diag[] before Pass 2 and only write to diag[] here.
+    // For simplicity, add the sum to existing diag value (caller zeroes before dispatch).
+    // sumDiag += baseDiag;
+
+    // Write accumulated diagonal
+    diag[cell] = sumDiag;
+}

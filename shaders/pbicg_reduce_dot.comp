@@ -1,0 +1,97 @@
+// pbicg_reduce_dot.comp — BiCGStab dot product Pass 1 (multi-WG safe)
+//
+// Each workgroup computes a partial dot product for one of 4 vector pairs
+// used in BiCGStab, writing result to dotPart[wgID].
+//
+// Pass 2 (blas_dot_pass2.comp) then reduces dotPart[] to a single scalar.
+//
+// Push constants:
+//   n     — vector length
+//   mode  — which dot product to compute:
+//     0: <r_tilde, r>
+//     1: <r_tilde, v>
+//     2: <t, s>
+//     3: <t, t>
+//     4: sum(|r|)   — L1 residual norm
+//     5: sum(r^2)   — L2 residual squared (sqrt on CPU)
+//     6: sum(t * s * diag) — <t, s_orig> where s=s_hat (s_orig = s_hat*diag)
+//
+// Bindings (all readonly except dotPart which is writeonly):
+//   0: r[]
+//   1: r_tilde[]
+//   2: v[]
+//   3: s[]
+//   4: t[]
+//   5: diag[]
+//   6: dotPart[] (writeonly, size = nWorkgroups)
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;
+    uint mode;
+} pc;
+
+layout(binding = 0, set = 0) readonly buffer BufR      { float r[]; };
+layout(binding = 1, set = 0) readonly buffer BufRtilde { float r_tilde[]; };
+layout(binding = 2, set = 0) readonly buffer BufV      { float v[]; };
+layout(binding = 3, set = 0) readonly buffer BufS      { float s[]; };
+layout(binding = 4, set = 0) readonly buffer BufT      { float t[]; };
+layout(binding = 5, set = 0) readonly buffer BufDiag   { float diag[]; };
+layout(binding = 6, set = 0) writeonly buffer BufOut   { float dotPart[]; };
+
+shared float sdata[256];
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint gid    = gl_WorkGroupID.x;
+    uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    uint i      = gl_GlobalInvocationID.x;
+
+    float sum = 0.0;
+
+    if (pc.mode == 0u) {
+        // <r_tilde, r>
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += r_tilde[idx] * r[idx];
+    } else if (pc.mode == 1u) {
+        // <r_tilde, v>
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += r_tilde[idx] * v[idx];
+    } else if (pc.mode == 2u) {
+        // <t, s>
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += t[idx] * s[idx];
+    } else if (pc.mode == 3u) {
+        // <t, t>
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += t[idx] * t[idx];
+    } else if (pc.mode == 5u) {
+        // mode == 5: sum(r^2) — L2 residual squared
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += r[idx] * r[idx];
+    } else if (pc.mode == 6u) {
+        // mode == 6: sum(t[i] * s[i] * diag[i]) — <t, s_hat*diag> = <t, s_orig>
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += t[idx] * s[idx] * diag[idx];
+    } else {
+        // mode == 4: sum(|r|) — L1 residual
+        for (uint idx = i; idx < pc.n; idx += stride)
+            sum += abs(r[idx]);
+    }
+
+    sdata[tid] = sum;
+    barrier();
+
+    // Binary tree reduction within workgroup
+    for (uint s2 = 256u / 2u; s2 > 0u; s2 >>= 1u) {
+        if (tid < s2) sdata[tid] += sdata[tid + s2];
+        barrier();
+    }
+
+    if (tid == 0u) {
+        dotPart[gid] = sdata[0];
+    }
+}

@@ -1,0 +1,33 @@
+#version 450
+// fieldops_grad_divide_tensor.comp — fvc::grad final divide-by-volume step for tensor
+// grad[cell*9 + comp] /= V[cell]  for all 9 components
+// 1 thread per cell, fully parallel
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;   // number of cells
+} pc;
+
+layout(binding = 0, std430) buffer       BufGrad { float grad[]; };   // nCells*9
+layout(binding = 1, std430) readonly buffer BufV   { float V[]; };     // nCells
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    float v = V[i];
+    if (v <= 0.0) return;
+
+    float invV = 1.0 / v;
+    uint i9 = i * 9u;
+    grad[i9]     *= invV;
+    grad[i9 + 1u] *= invV;
+    grad[i9 + 2u] *= invV;
+    grad[i9 + 3u] *= invV;
+    grad[i9 + 4u] *= invV;
+    grad[i9 + 5u] *= invV;
+    grad[i9 + 6u] *= invV;
+    grad[i9 + 7u] *= invV;
+    grad[i9 + 8u] *= invV;
+}

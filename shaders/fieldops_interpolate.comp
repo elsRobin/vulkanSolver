@@ -1,0 +1,35 @@
+#version 450
+// fieldops_interpolate.comp — fvc::interpolate (linear scheme)
+// phi_face[f] = w[f] * phi_cell[owner[f]] + (1.0 - w[f]) * phi_cell[neighbour[f]]
+// For boundary faces (f >= nInternalFaces): phi_face[f] = phi_cell[owner[f]]
+// 1 thread per face, fully parallel, no data dependency
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint nFaces;          // total number of faces
+    uint nInternalFaces;  // internal faces count (for boundary handling)
+} pc;
+
+layout(binding = 0, std430) readonly buffer BufPhiC   { float phiCell[]; };
+layout(binding = 1, std430) readonly buffer BufOwner   { int   owner[]; };
+layout(binding = 2, std430) readonly buffer BufNeigh   { int   neighbour[]; };
+layout(binding = 3, std430) readonly buffer BufW       { float w[]; };
+layout(binding = 4, std430) buffer       BufPhiF    { float phiFace[]; };
+
+void main() {
+    uint f = gl_GlobalInvocationID.x;
+    if (f >= pc.nFaces) return;
+
+    int o = owner[f];
+    float phiO = phiCell[o];
+
+    if (f < pc.nInternalFaces) {
+        int n = neighbour[f];
+        float wf = w[f];
+        phiFace[f] = wf * phiO + (1.0 - wf) * phiCell[n];
+    } else {
+        // Boundary face: copy owner value (simplified BC treatment)
+        phiFace[f] = phiO;
+    }
+}

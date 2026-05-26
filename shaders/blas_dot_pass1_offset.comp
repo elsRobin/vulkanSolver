@@ -1,0 +1,58 @@
+// blas_dot_pass1_offset.comp
+// Dot product pass 1 — with offset into shared dotPartBuf
+// Used in multi-dispatch PBiCG: multiple dots share one dotPartBuf,
+// each dot writes its partial sums at a unique offset.
+//
+// Workgroup size: 256
+// Push constants: { uint n; uint nWg; uint offset; }
+// Binding 0: x[]  (readonly)
+// Binding 1: y[]  (readonly)
+// Binding 2: dotPartBuf[] (writeonly) — writes to [offset + wgID]
+//
+// dispatch: (nWg, 1, 1)
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;       // vector length
+    uint nWg;     // number of workgroups for this dot
+    uint offset;  // base offset into dotPartBuf for this dot
+} pc;
+
+layout(binding = 0, set = 0) readonly  buffer BufX     { float x[]; };
+layout(binding = 1, set = 0) readonly  buffer BufY     { float y[]; };
+layout(binding = 2, set = 0) writeonly buffer BufPart  { float dotPart[]; };
+
+shared float sdata[256];
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint gid    = gl_WorkGroupID.x;
+    uint stride = gl_WorkGroupSize.x * gl_NumWorkGroups.x;
+    uint i      = gl_GlobalInvocationID.x;
+
+    // Per-thread accumulation (handles n > total_threads)
+    float sum = 0.0;
+    for (uint idx = i; idx < pc.n; idx += stride) {
+        sum += x[idx] * y[idx];
+    }
+    sdata[tid] = sum;
+    barrier();
+
+    // Binary tree reduction within workgroup
+    if (tid < 128u) { sdata[tid] += sdata[tid + 128]; } barrier();
+    if (tid < 64u)  { sdata[tid] += sdata[tid + 64];  } barrier();
+    if (tid < 32u)  { sdata[tid] += sdata[tid + 32];  } barrier();
+    if (tid < 16u)  { sdata[tid] += sdata[tid + 16];  } barrier();
+    if (tid < 8u)   { sdata[tid] += sdata[tid + 8];   } barrier();
+    if (tid < 4u)   { sdata[tid] += sdata[tid + 4];   } barrier();
+    if (tid < 2u)   { sdata[tid] += sdata[tid + 2];   } barrier();
+    if (tid < 1u)   { sdata[tid] += sdata[tid + 1];   } barrier();
+
+    // Write partial sum at offset + workgroup ID
+    if (tid == 0u) {
+        dotPart[pc.offset + gid] = sdata[0];
+    }
+}

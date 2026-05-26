@@ -1,0 +1,375 @@
+// pcg_kernel.comp — Single-Dispatch GPU PCG Solver
+//
+// Runs the entire Preconditioned Conjugate Gradient loop on GPU
+// in a SINGLE dispatch (up to maxIterations).
+//
+// Algorithm (mirrors OpenFOAM PCG.C):
+//   1. w = A * psi           (CSR SpMV, inlined)
+//   2. r = b - w
+//   3. Loop:
+//      a. w = r / diag        (diagonal preconditioner, inlined)
+//      b. wArA = dot(w, r)    (shared-memory reduction)
+//      c. update p:
+//         iter==0: p = w
+//         else:    p = w + beta*p
+//      d. w = A * p           (CSR SpMV, inlined)
+//      e. wApA = dot(w, p)    (shared-memory reduction)
+//      f. check singularity
+//      g. alpha = wArA / wApA
+//      h. psi += alpha * p
+//      i. r   -= alpha * w
+//      j. check convergence (L1 norm of r)
+//
+// Design:
+//   - ALL operations (SpMV, BLAS, preconditioner) are INLINED.
+//   - Dot products use SHARED MEMORY within workgroup for partial sums,
+//     then ATOMIC ADD on a global uint counter to coordinate cross-WG
+//     final reduction.
+//   - Convergence check done on GPU; shader writes result to info buffer.
+//   - CPU reads info[] after shader completes (single GPU-CPU sync point).
+//
+// Cross-workgroup sync pattern:
+//   1. All workgroups write partial sum to dotPart[wgID]
+//   2. atomicAdd(ac[0], 1u) — total increments tracked
+//   3. If total == nWg, this is the LAST workgroup → do final sum
+//   4. All workgroups poll ac[0] == nWg before proceeding
+//
+// Buffer bindings (13 total):
+//   0:  psi[]          (readwrite) — solution vector
+//   1:  source[]       (readonly)  — RHS vector b
+//   2:  diag[]         (readonly)  — diagonal of A
+//   3:  p[]            (readwrite) — search direction
+//   4:  w[]            (readwrite) — temp: precond residual / SpMV output
+//   5:  r[]            (readwrite) — residual
+//   6:  csr_rowPtr[]   (readonly)  — CSR row pointers (nCells+1)
+//   7:  csr_colIdx[]   (readonly)  — CSR column indices
+//   8:  csr_values[]   (readonly)  — CSR nonzero values
+//   9:  dotPart[]      (readwrite) — partial sums (size = nWg)
+//   10: dotRes[]       (readwrite) — scalar dot result
+//   11: ac[]           (readwrite) — atomic counter (1 uint)
+//   12: info[]         (readwrite) — {iterations, converged, resid, ratio}
+//
+// Push constants (32 bytes):
+//   nCells, maxIter, minIter, nWg, tol, relTol, diagMin, normFactor
+//
+// Workgroup size: 256
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+// ============================================================
+// Push Constants
+// ============================================================
+layout(push_constant) uniform PushConst {
+    uint  nCells;
+    uint  maxIterations;
+    uint  minIterations;
+    uint  nWg;
+    float tolerance;
+    float relTolerance;
+    float diagMin;
+    float normFactor;
+} pc;
+
+// ============================================================
+// Buffer Bindings
+// ============================================================
+layout(binding = 0,  std430) buffer         PsiBuf    { float psi[]; };
+layout(binding = 1,  std430) readonly buffer SourceBuf { float source[]; };
+layout(binding = 2,  std430) readonly buffer DiagBuf   { float diag[]; };
+layout(binding = 3,  std430) buffer         PBuf      { float p[]; };
+layout(binding = 4,  std430) buffer         WBuf      { float w[]; };
+layout(binding = 5,  std430) buffer         RBuf      { float r[]; };
+layout(binding = 6,  std430) readonly buffer RowPtrBuf { int rowPtr[]; };
+layout(binding = 7,  std430) readonly buffer ColIdxBuf { int colIdx[]; };
+layout(binding = 8,  std430) readonly buffer ValuesBuf { float csrVals[]; };
+layout(binding = 9,  std430) buffer         DotPartBuf { float dotPart[]; };
+layout(binding = 10, std430) buffer         DotResBuf  { float dotRes[]; };
+layout(binding = 11, std430) buffer         ACtrBuf    { uint ac[]; };
+layout(binding = 12, std430) buffer         InfoBuf    {
+    uint  info_iter;
+    uint  info_conv;
+    float info_resid;
+    float info_ratio;
+};
+
+// ============================================================
+// Shared Memory
+// ============================================================
+shared float sShm[256];
+
+// ============================================================
+// Inline CSR SpMV: w[i] = diag[i]*p[i] + sum(csrVals[j]*p[colIdx[j]])
+// ============================================================
+void inline_spmv(uint n) {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+
+    float sum = diag[i] * p[i];
+    for (int j = rowPtr[i]; j < rowPtr[i + 1]; j++) {
+        sum += csrVals[j] * p[colIdx[j]];
+    }
+    w[i] = sum;
+}
+
+// ============================================================
+// Inline Diagonal Preconditioner: w[i] /= diag[i]  (in-place)
+// ============================================================
+void inline_precond(uint n) {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n) return;
+    float d = diag[i];
+    if (abs(d) >= pc.diagMin) {
+        w[i] = w[i] / d;
+    }
+}
+
+// ============================================================
+// Dot product: dotRes[0] = w . r   (if dotP=false)  or  w . p  (if dotP=true)
+//
+// Cross-workgroup final reduction via atomic counter:
+//   1. Each WG writes partial sum to dotPart[wgID]
+//   2. atomicAdd(ac[0], 1) increments the counter
+//   3. If the result == nWg, this is the last WG → sum dotPart[] → dotRes[0]
+//      and reset ac[0] to nWg (signal completion)
+//   4. All WGs poll ac[0] == nWg before proceeding
+// ============================================================
+void reduce_dot(uint n, bool dotP) {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint stride = pc.nWg * 256u;
+    uint i = gl_GlobalInvocationID.x;
+
+    // Local product sum
+    float s = 0.0;
+    for (uint idx = i; idx < n; idx += stride) {
+        s += w[idx] * (dotP ? p[idx] : r[idx]);
+    }
+    sShm[lid] = s;
+    barrier();
+
+    // Binary tree reduction (256 → 1)
+    if (lid < 128u) { sShm[lid] += sShm[lid + 128]; } barrier();
+    if (lid < 64u)  { sShm[lid] += sShm[lid + 64];  } barrier();
+    if (lid < 32u)  { sShm[lid] += sShm[lid + 32];  } barrier();
+    if (lid < 16u)  { sShm[lid] += sShm[lid + 16];  } barrier();
+    if (lid < 8u)   { sShm[lid] += sShm[lid + 8];   } barrier();
+    if (lid < 4u)   { sShm[lid] += sShm[lid + 4];   } barrier();
+    if (lid < 2u)   { sShm[lid] += sShm[lid + 2];   } barrier();
+    if (lid < 1u)   { sShm[lid] += sShm[lid + 1];   } barrier();
+
+    // Write WG partial sum
+    if (lid == 0u) {
+        dotPart[gid] = sShm[0];
+    }
+    barrier();
+
+    // Cross-workgroup: atomic add to counter, last one does final sum
+    if (lid == 0u) {
+        uint prev = atomicAdd(ac[0], 1u);
+        if (prev + 1u == pc.nWg) {
+            // This is the LAST workgroup
+            float total = 0.0;
+            for (uint k = 0u; k < pc.nWg; k++) {
+                total += dotPart[k];
+            }
+            dotRes[0] = total;
+            // Reset counter to nWg as "done" signal
+            ac[0] = pc.nWg;
+        }
+    }
+
+    // Poll until counter is back to nWg (last WG finished)
+    if (lid == 0u) {
+        while (ac[0] != pc.nWg) { /* spin */ }
+    }
+    barrier();
+}
+
+// ============================================================
+// Residual L1 norm: dotRes[0] = sum(|r[i]|)
+// Same pattern as reduce_dot.
+// ============================================================
+void reduce_residual(uint n) {
+    uint lid = gl_LocalInvocationID.x;
+    uint gid = gl_WorkGroupID.x;
+    uint stride = pc.nWg * 256u;
+    uint i = gl_GlobalInvocationID.x;
+
+    float s = 0.0;
+    for (uint idx = i; idx < n; idx += stride) {
+        s += abs(r[idx]);
+    }
+    sShm[lid] = s;
+    barrier();
+
+    if (lid < 128u) { sShm[lid] += sShm[lid + 128]; } barrier();
+    if (lid < 64u)  { sShm[lid] += sShm[lid + 64];  } barrier();
+    if (lid < 32u)  { sShm[lid] += sShm[lid + 32];  } barrier();
+    if (lid < 16u)  { sShm[lid] += sShm[lid + 16];  } barrier();
+    if (lid < 8u)   { sShm[lid] += sShm[lid + 8];   } barrier();
+    if (lid < 4u)   { sShm[lid] += sShm[lid + 4];   } barrier();
+    if (lid < 2u)   { sShm[lid] += sShm[lid + 2];   } barrier();
+    if (lid < 1u)   { sShm[lid] += sShm[lid + 1];   } barrier();
+
+    if (lid == 0u) {
+        dotPart[gid] = sShm[0];
+    }
+    barrier();
+
+    if (lid == 0u) {
+        uint prev = atomicAdd(ac[0], 1u);
+        if (prev + 1u == pc.nWg) {
+            float total = 0.0;
+            for (uint k = 0u; k < pc.nWg; k++) {
+                total += dotPart[k];
+            }
+            dotRes[0] = total;
+            ac[0] = pc.nWg;
+        }
+    }
+
+    if (lid == 0u) {
+        while (ac[0] != pc.nWg) { /* spin */ }
+    }
+    barrier();
+}
+
+// ============================================================
+// MAIN — Full PCG Loop
+// ============================================================
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint n   = pc.nCells;
+
+    // ==========================================================
+    // Step 1: w = A * psi
+    // SpMV reads from p[], so copy psi → p first.
+    // ==========================================================
+    {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) p[i] = psi[i];
+    }
+    barrier();
+    inline_spmv(n);
+    barrier();
+
+    // ==========================================================
+    // Step 2: r = source - w
+    // ==========================================================
+    {
+        uint i = gl_GlobalInvocationID.x;
+        if (i < n) r[i] = source[i] - w[i];
+    }
+    barrier();
+
+    // ==========================================================
+    // Compute initial residual: ||r||_1 / normFactor
+    // ==========================================================
+    reduce_residual(n);
+    float initResid = dotRes[0] / pc.normFactor;
+
+    if (lid == 0u) {
+        info_iter  = 0u;
+        info_conv  = (initResid < pc.tolerance) ? 1u : 0u;
+        info_resid = initResid;
+        info_ratio = 1.0;
+    }
+    barrier();
+
+    // Early exit if already converged
+    if (info_conv != 0u) return;
+
+    // ==========================================================
+    // PCG Iteration Loop
+    // ==========================================================
+    float wArA    = 0.0;
+    float wArAold = 1.0;
+
+    for (uint iter = 0u; iter < pc.maxIterations; iter++) {
+
+        // (a) Precondition: w = M^-1 * r
+        {
+            uint i = gl_GlobalInvocationID.x;
+            if (i < n) w[i] = r[i];
+        }
+        barrier();
+        inline_precond(n);
+        barrier();
+
+        // (b) wArA = dot(w, r)
+        reduce_dot(n, false);
+        wArA = dotRes[0];
+
+        // (c) Update search direction p
+        if (iter == 0u) {
+            {
+                uint i = gl_GlobalInvocationID.x;
+                if (i < n) p[i] = w[i];
+            }
+        } else {
+            float beta = wArA / wArAold;
+            {
+                uint i = gl_GlobalInvocationID.x;
+                if (i < n) {
+                    p[i] = w[i] + beta * p[i];
+                }
+            }
+        }
+        wArAold = wArA;
+        barrier();
+
+        // (d) w = A * p  (CSR SpMV)
+        inline_spmv(n);
+        barrier();
+
+        // (e) wApA = dot(w, p)
+        reduce_dot(n, true);
+        float wApA = dotRes[0];
+
+        // (f) Check singularity
+        bool sing = (abs(wApA) < pc.normFactor * 1.0e-15);
+        if (lid == 0u && sing) {
+            info_iter  = iter + 1u;
+            info_conv  = 0u;
+            info_resid = initResid;
+            info_ratio = 1.0;
+        }
+        barrier();
+        if (sing) return;
+
+        // (g) alpha = wArA / wApA
+        float alpha = wArA / wApA;
+
+        // (h) psi += alpha * p
+        // (i) r   -= alpha * w
+        {
+            uint i = gl_GlobalInvocationID.x;
+            if (i < n) {
+                psi[i] += alpha * p[i];
+                r[i]   -= alpha * w[i];
+            }
+        }
+        barrier();
+
+        // (j) Convergence check
+        reduce_residual(n);
+        float finalResid = dotRes[0] / pc.normFactor;
+        float ratio = finalResid / (initResid + 1.0e-30);
+
+        bool converged = false;
+        if (finalResid < pc.tolerance) converged = true;
+        if (iter >= pc.minIterations && ratio < pc.relTolerance) converged = true;
+
+        if (lid == 0u) {
+            info_iter  = iter + 1u;
+            info_conv  = converged ? 1u : 0u;
+            info_resid = finalResid;
+            info_ratio = ratio;
+        }
+        barrier();
+
+        if (converged) return;
+    }
+}

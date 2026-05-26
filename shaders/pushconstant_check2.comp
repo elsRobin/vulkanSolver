@@ -1,0 +1,33 @@
+// pushconstant_check2.comp
+// Diagnostic: match C++ struct PC { uint32_t a,b,c,d; float e,f,g,h; }
+// C++ writes 8 bytes offset 0: nCells, maxIter
+// The issue: maybe uint in GLSL is 64-bit on AMD?
+#version 450
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform PushConst {
+    uvec2   u0;     // offset 0: nCells, maxIter
+    uvec2   u1;     // offset 8: minIter, nWg
+    vec4     f0;     // offset 16: tolerance, relTolerance, diagMin, normFactor
+} pc;
+
+layout(binding = 15, std430) buffer InfoBuf {
+    uint  info_iter;
+    uint  info_conv;
+    float info_resid;
+    float info_ratio;
+} info;
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) {
+        // From u0.x = nCells, u0.y = maxIter
+        info.info_iter  = pc.u0.x;
+        // From u1.y = nWg
+        info.info_conv  = pc.u1.y;
+        // From f0.x = tolerance (we test with maxIter as float)
+        info.info_resid = pc.f0.x;
+        // From f0.w = normFactor
+        info.info_ratio = pc.f0.w;
+    }
+    barrier();
+}

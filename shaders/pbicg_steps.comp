@@ -1,0 +1,126 @@
+// pbicg_steps.comp — BiCGStab vector update steps (no reduction)
+//
+// This shader handles all non-reduce operations in the BiCGStab algorithm.
+// The CPU controls the outer loop, dispatching this shader with different
+// 'phase' values to sequence through the algorithm.
+//
+// Phases:
+//   0: Init residual pass B — r = source - v (v already holds A*psi from SpMV)
+//      Also sets r_tilde = r (only on first call, when initRtilde=1)
+//   1: p update — p = r + beta*(p - omega*v)
+//   2: Apply diagonal preconditioner to p — p[i] /= diag[i]
+//   3: s update — s = r - alpha*v
+//   4: Apply diagonal preconditioner to s — s[i] /= diag[i]
+//   5: psi and r update (s_hat variant) — psi += alpha*p + omega*s; r = s*diag - omega*t
+//      NOTE: At this point s = s_hat (after phase 4). r = s_hat*diag - omega*t
+//      restores the true residual invariant: r = b - A*psi.
+//   6: Copy psi → p (for initial SpMV: v = A*psi, use p as input)
+//   9: Same as 5 but uses reconstructed s_orig = s_hat*diag for r update.
+//      Use phase 9 instead of phase 5 for correct residual tracking.
+//
+// SpMV is handled by spmv_csr.comp (separate shader + descriptor set).
+//
+// Push constants (32 bytes):
+//   phase, initRtilde, n, _pad
+//   alpha, omega, beta, diagMin
+//
+// Buffer bindings (9 total):
+//   0: psi[]      (readwrite)
+//   1: source[]   (readonly)
+//   2: diag[]     (readonly)
+//   3: r[]        (readwrite)
+//   4: r_tilde[]  (readwrite)
+//   5: p[]        (readwrite)
+//   6: v[]        (readonly during steps 1,3,5; writeonly for SpMV)
+//   7: s[]        (readwrite)
+//   8: t[]        (readonly during step 5)
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint  phase;
+    uint  initRtilde;   // if 1, set r_tilde = r after computing r (phase 0 only)
+    uint  n;
+    uint  _pad;
+    float alpha;
+    float omega;
+    float beta;
+    float diagMin;
+} pc;
+
+layout(binding = 0, set = 0) buffer         BufPsi    { float psi[]; };
+layout(binding = 1, set = 0) readonly buffer BufSource { float source[]; };
+layout(binding = 2, set = 0) readonly buffer BufDiag   { float diag[]; };
+layout(binding = 3, set = 0) buffer         BufR      { float r[]; };
+layout(binding = 4, set = 0) buffer         BufRtilde { float r_tilde[]; };
+layout(binding = 5, set = 0) buffer         BufP      { float p[]; };
+layout(binding = 6, set = 0) buffer         BufV      { float v[]; };
+layout(binding = 7, set = 0) buffer         BufS      { float s[]; };
+layout(binding = 8, set = 0) readonly buffer BufT     { float t[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    if (pc.phase == 0u) {
+        // r = source - v  (v holds A*psi after SpMV)
+        float ri = source[i] - v[i];
+        r[i] = ri;
+        if (pc.initRtilde != 0u) {
+            r_tilde[i] = ri;
+        }
+
+    } else if (pc.phase == 1u) {
+        // p = r + beta*(p - omega*v)
+        p[i] = r[i] + pc.beta * (p[i] - pc.omega * v[i]);
+
+    } else if (pc.phase == 2u) {
+        // Diagonal preconditioner in-place on p: p[i] /= diag[i]
+        float d = diag[i];
+        if (abs(d) >= pc.diagMin) {
+            p[i] = p[i] / d;
+        }
+
+    } else if (pc.phase == 3u) {
+        // s = r - alpha*v
+        s[i] = r[i] - pc.alpha * v[i];
+
+    } else if (pc.phase == 4u) {
+        // Diagonal preconditioner in-place on s: s[i] /= diag[i]
+        float d = diag[i];
+        if (abs(d) >= pc.diagMin) {
+            s[i] = s[i] / d;
+        }
+
+    } else if (pc.phase == 5u) {
+        // psi += alpha*p_hat + omega*s_hat
+        // r = s - omega*t
+        // NOTE: s_hat = s/diag is computed inline (s buffer is NOT modified)
+        float s_hat = (abs(diag[i]) >= pc.diagMin) ? s[i] / diag[i] : s[i];
+        psi[i] += pc.alpha * p[i] + pc.omega * s_hat;
+        r[i]    = s[i] - pc.omega * t[i];
+
+    } else if (pc.phase == 9u) {
+        // psi += alpha*p + omega*s_hat
+        // r = s_hat*diag - omega*t  (reconstruct s_orig = s_hat*diag)
+        // Preserves the true residual invariant: r = b - A*psi
+        float s_hat = s[i];
+        psi[i] += pc.alpha * p[i] + pc.omega * s_hat;
+        r[i]    = s_hat * diag[i] - pc.omega * t[i];
+
+    } else if (pc.phase == 7u) {
+        // Restore p from in-place precondition: p[i] *= diag[i]
+        // Phase 2 does p/=diag in-place, but BiCGStab Phase 1 needs the
+        // original (unpreconditioned) p. This phase restores it.
+        float d = diag[i];
+        if (abs(d) >= pc.diagMin) {
+            p[i] = p[i] * d;
+        }
+
+    } else if (pc.phase == 6u) {
+        // Copy psi → p  (so SpMV can read from p as input buffer)
+        p[i] = psi[i];
+    }
+}

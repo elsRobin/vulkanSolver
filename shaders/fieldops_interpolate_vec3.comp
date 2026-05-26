@@ -1,0 +1,43 @@
+#version 450
+// fieldops_interpolate_vec3.comp — fvc::interpolate for vector fields
+// phiFace_vec3[f] = w[f] * phiCell_vec3[owner[f]] + (1.0-w[f]) * phiCell_vec3[neighbour[f]]
+// For boundary faces (f >= nInternalFaces): phiFace[f] = phiCell[owner[f]]
+// 1 thread per face, fully parallel, no data dependency
+// phiCell and phiFace stored as flat float arrays (3 components per element)
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint nFaces;          // total number of faces
+    uint nInternalFaces;  // internal faces count (for boundary handling)
+} pc;
+
+layout(binding = 0, std430) readonly buffer BufPhiC   { float phiCell[]; };   // nCells*3
+layout(binding = 1, std430) readonly buffer BufOwner   { int   owner[]; };
+layout(binding = 2, std430) readonly buffer BufNeigh   { int   neighbour[]; };
+layout(binding = 3, std430) readonly buffer BufW       { float w[]; };
+layout(binding = 4, std430) buffer       BufPhiF    { float phiFace[]; };   // nFaces*3
+
+void main() {
+    uint f = gl_GlobalInvocationID.x;
+    if (f >= pc.nFaces) return;
+
+    int o = owner[f];
+    float phiOx = phiCell[o * 3u];
+    float phiOy = phiCell[o * 3u + 1u];
+    float phiOz = phiCell[o * 3u + 2u];
+
+    if (f < pc.nInternalFaces) {
+        int n = neighbour[f];
+        float wf = w[f];
+        float w1 = 1.0 - wf;
+        phiFace[f * 3u]     = wf * phiOx + w1 * phiCell[n * 3u];
+        phiFace[f * 3u + 1u] = wf * phiOy + w1 * phiCell[n * 3u + 1u];
+        phiFace[f * 3u + 2u] = wf * phiOz + w1 * phiCell[n * 3u + 2u];
+    } else {
+        // Boundary face: copy owner value
+        phiFace[f * 3u]     = phiOx;
+        phiFace[f * 3u + 1u] = phiOy;
+        phiFace[f * 3u + 2u] = phiOz;
+    }
+}

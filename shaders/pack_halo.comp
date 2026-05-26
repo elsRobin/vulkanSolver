@@ -1,0 +1,43 @@
+// pack_halo.comp — Phase 5: GPU Halo Pack Kernel (Gather)
+//
+// Gathers halo face values from field buffer to send buffer using indirect
+// indexing via interiorCellIds.
+//
+// For each halo face i owned by cell c = interiorCellIds[i]:
+//   sendBuf[i] = fieldBuf[c]
+//
+// This replaces the incorrect vkCmdCopyBuffer approach which does a bulk copy
+// and ignores the scatter/gather indexing.
+//
+// Bindings:
+//   0: fieldBuf[]         — full field including interior + halo cells [nCells] (RO)
+//   1: sendBuf[]          — halo values to send via MPI [nFaces] (WO)
+//   2: interiorCellIds[]  — owner cell IDs for each halo face [nFaces] (RO)
+//
+// Push constants (4 bytes):
+//   uint nFaces — number of halo faces in this patch
+
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConst {
+    uint nFaces;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufField { float field[]; };
+layout(set = 0, binding = 1) buffer BufSend { float send[]; };
+layout(set = 0, binding = 2) readonly buffer BufIdx { uint interiorCellIds[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.nFaces) return;
+
+    // Gather: read from field[interiorCellIds[i]], write to send[i]
+    uint cellId = interiorCellIds[i];
+    float val = field[cellId];
+    send[i] = val;
+}

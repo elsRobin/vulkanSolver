@@ -1,0 +1,58 @@
+// assemble_face.comp — Phase 5 Pass 1: Per-Face GPU Matrix Assembly
+//
+// GPU computes face contributions and writes them to faceCoeff/upper/lower buffers.
+// Each face is processed independently by exactly one workgroup thread.
+// No atomic operations needed — each face writes to unique indices.
+//
+// Pass 1 Algorithm (OpenFOAM laplacian case):
+//   For face f with gamma[f] as diffusion coefficient:
+//     upper[f] = -gamma[f]   (contribution to neighbour cell)
+//     lower[f] = -gamma[f]   (contribution to owner cell)
+//     faceCoeff[f] = gamma[f] (stored for Pass 2)
+//
+// Pass 1 is barrier-free within the kernel since each face writes unique locations.
+// However, we zero the output buffers before dispatching (done by caller).
+//
+// Bindings:
+//   0: gamma[]      — input diffusion coefficient per face [nFaces] (RO)
+//   1: upper[]      — upper diagonal contribution [nInternalFaces] (WO)
+//   2: lower[]      — lower diagonal contribution [nInternalFaces] (WO)
+//   3: faceCoeff[]  — intermediate face coefficient for Pass 2 [nInternalFaces] (WO)
+//
+// Push constants (4 bytes):
+//   uint nFaces — total number of internal faces
+
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConst {
+    uint nFaces;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufGamma { float gamma[]; };
+layout(set = 0, binding = 1) buffer BufUpper { float upper[]; };
+layout(set = 0, binding = 2) buffer BufLower { float lower[]; };
+layout(set = 0, binding = 3) buffer BufFaceCoeff { float faceCoeff[]; };
+
+void main()
+{
+    uint f = gl_GlobalInvocationID.x;
+    if (f >= pc.nFaces) return;
+
+    float g = gamma[f];
+
+    // OpenFOAM laplacian convention:
+    //   fvm::laplacian(gamma, phi) produces:
+    //     diag[C] += sum_over_faces(gamma_f * Sf_f)
+    //     upper[f] = -gamma_f   (contribution from owner to neighbour)
+    //     lower[f] = -gamma_f   (contribution from neighbour to owner)
+    //
+    // For a simple diffusion operator with uniform gamma:
+    //   upper[f] = lower[f] = -gamma[f]
+    //   faceCoeff[f] = gamma[f] (for Pass 2: diag[C] += gamma * Sf weighting)
+
+    float negG = -g;
+    upper[f] = negG;
+    lower[f] = negG;
+    faceCoeff[f] = g;
+}

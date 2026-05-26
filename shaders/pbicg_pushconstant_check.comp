@@ -1,0 +1,33 @@
+// pbicg_pushconstant_check.comp
+// Diagnostic: write push constants to info buffer
+#version 450
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint  nCells;
+    uint  maxIterations;
+    uint  minIterations;
+    uint  nWg;
+    float tolerance;
+    float relTolerance;
+    float diagMin;
+    float normFactor;
+} pc;
+
+layout(binding = 15, std430) buffer InfoBuf {
+    uint  info_iter;
+    uint  info_conv;
+    float info_resid;
+    float info_ratio;
+} info;
+
+void main() {
+    if (gl_GlobalInvocationID.x == 0u) {
+        // Write push constants directly to info buffer for host to read
+        info.info_iter  = pc.nCells;
+        info.info_conv  = pc.nWg;  // store nWg in info_conv (uint)
+        info.info_resid = float(pc.maxIterations);  // store maxIter as float
+        info.info_ratio = pc.normFactor;
+    }
+    barrier();
+}

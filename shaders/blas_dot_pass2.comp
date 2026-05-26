@@ -1,0 +1,44 @@
+// blas_dot_pass2.comp — 点积第二趟：归约部分和至单个值
+// Workgroup size: 256
+// 处理 up to 256*256 = 65536 个部分和
+// Push constants: nPartial (实际的部分和数量)
+// Binding 0: inPartial[] (来自 pass1 的输出)
+// Binding 1: outSum[1] (最终点积结果，1个 float)
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint nPartial;
+} pc;
+
+layout(binding = 0, set = 0) readonly buffer BufIn  { float inPartial[]; };
+layout(binding = 1, set = 0) writeonly buffer BufOut { float outSum; };
+
+shared float sdata[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+
+    // 每个线程累加（处理 nPartial > 256 的情况）
+    float sum = 0.0;
+    for (uint i = tid; i < pc.nPartial; i += 256) {
+        sum += inPartial[i];
+    }
+    sdata[tid] = sum;
+    barrier();
+
+    // Workgroup 内归约
+    for (uint s = 256 / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sdata[tid] += sdata[tid + s];
+        }
+        barrier();
+    }
+
+    // 写入最终结果
+    if (tid == 0) {
+        outSum = sdata[0];
+    }
+}

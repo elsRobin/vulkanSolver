@@ -1,0 +1,35 @@
+// ultra_simple.comp — Ultra-minimal shader to test DotRes write/read
+// Just writes DotRes[0] = 12345.678 and DotPart[0] = 99999.0
+// NO barriers, NO conditions, NO shared memory
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+// Push constants (minimal)
+layout(push_constant) uniform PushConst {
+    uint  nCells;
+    uint  maxIterations;
+    uint  minIterations;
+    uint  nWg;
+    float tolerance;
+    float relTolerance;
+    float diagMin;
+    float normFactor;
+} pc;
+
+// Minimal bindings - only dotPart and dotRes
+layout(binding = 12) buffer DotPartBuf { float dotPart[]; };
+layout(binding = 13) buffer DotResBuf  { float dotRes[]; };
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+
+    // Write to dotPart[gid] and dotRes[gid] from ALL threads
+    // (no conditions, no barriers)
+    if (gid == 0u) {
+        dotPart[gid] = 99999.0;  // Write to dotPart[0]
+        dotRes[gid] = 12345.678;  // Write to dotRes[0]
+    }
+}

@@ -1,0 +1,29 @@
+// precond_diag.comp — Diagonal (Jacobi) Preconditioner: y[i] = x[i] / diag[i]
+// Workgroup size: 256
+// Push constants: n, diagMin (minimum diagonal threshold for zero protection)
+//
+// For near-zero diagonal elements (|diag[i]| < diagMin), uses identity (y[i] = x[i])
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint  n;
+    float diagMin;  // minimum absolute diagonal threshold
+} pc;
+
+layout(binding = 0, set = 0) readonly buffer BufDiag { float diag[]; };
+layout(binding = 1, set = 0) buffer BufY       { float y[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) return;
+
+    float d = diag[idx];
+    // Protect against near-zero or zero diagonal entries
+    if (abs(d) >= pc.diagMin) {
+        y[idx] = y[idx] / d;
+    }
+    // else: y[idx] = y[idx] (identity, leave unchanged)
+}

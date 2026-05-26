@@ -1,0 +1,45 @@
+// unpack_halo.comp — Phase 5: GPU Halo Unpack Kernel (Scatter)
+//
+// Reads halo values from recv buffer (filled by MPI) and scatters them
+// to the appropriate positions in the full field buffer using indirect
+// indexing via haloCellIds.
+//
+// For each halo face i owned by ghost cell c = haloCellIds[i]:
+//   fieldBuf[c] = recvBuf[i]
+//
+// FIX (P4): Previously wrote directly to field[localIdx], ignoring the
+// indirect mapping. For non-structured meshes, halo cell indices are NOT
+// sequential and must use the haloCellIds indirection buffer.
+//
+// Bindings:
+//   0: recvBuf[]       — halo values received from MPI [nFaces] (RO)
+//   1: fieldBuf[]      — full field including interior + halo cells [nCells] (WO)
+//   2: haloCellIds[]   — ghost/halo cell IDs for each received face [nFaces] (RO)
+//
+// Push constants (4 bytes):
+//   uint nFaces — number of halo faces in this patch
+
+#version 450
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PushConst {
+    uint nFaces;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufRecv { float recv[]; };
+layout(set = 0, binding = 1) buffer BufField { float field[]; };
+layout(set = 0, binding = 2) readonly buffer BufHaloCellIds { uint haloCellIds[]; };
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.nFaces) return;
+
+    // Scatter: read from recv[i], write to field[haloCellIds[i]]
+    float val = recv[i];
+    uint haloCellId = haloCellIds[i];
+    field[haloCellId] = val;
+}

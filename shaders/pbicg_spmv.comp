@@ -1,0 +1,74 @@
+// pbicg_spmv.comp — BiCGStab CSR SpMV with dual input/output routing
+//
+// Computes:
+//   if outputFlag == 0: v[i] = sum_j( csrVals[j] * inputVec[colIdx[j]] )
+//   if outputFlag == 1: t[i] = sum_j( csrVals[j] * inputVec[colIdx[j]] )
+//
+// inputFlag selects input vector:
+//   0 → reads from p[]   (for v = A*p_hat)
+//   1 → reads from s[]   (for t = A*s_hat or t = A*s)
+//
+// precondFlag: when set, applies diagonal preconditioner inline during SpMV:
+//   t[i] = sum_j( csrVals[j] * (s[col[j]] / diag[col[j]]) )
+//   This computes t = A * diag^{-1} * s = A * s_hat without modifying s.
+//
+// Push constants (20 bytes):
+//   n, inputFlag, outputFlag, precondFlag, diagMin
+//
+// Buffer bindings:
+//   0: p[]         (readonly, input when inputFlag==0)
+//   1: s[]         (readonly, input when inputFlag==1)
+//   2: v[]         (writeonly, output when outputFlag==0)
+//   3: t[]         (writeonly, output when outputFlag==1)
+//   4: rowPtr[]    (readonly)
+//   5: colIdx[]    (readonly)
+//   6: csrVals[]   (readonly)
+//   7: diag[]      (readonly, for inline precondition)
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;
+    uint inputFlag;
+    uint outputFlag;
+    uint precondFlag;
+    float diagMin;
+} pc;
+
+layout(binding = 0, set = 0) readonly buffer BufP      { float p[]; };
+layout(binding = 1, set = 0) readonly buffer BufS      { float s[]; };
+layout(binding = 2, set = 0) writeonly buffer BufV     { float v[]; };
+layout(binding = 3, set = 0) writeonly buffer BufT     { float t[]; };
+layout(binding = 4, set = 0) readonly buffer BufRowPtr { int rowPtr[]; };
+layout(binding = 5, set = 0) readonly buffer BufColIdx { int colIdx[]; };
+layout(binding = 6, set = 0) readonly buffer BufVals   { float csrVals[]; };
+layout(binding = 7, set = 0) readonly buffer BufDiag   { float diag[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+
+    float sum = 0.0;
+    int start = rowPtr[i];
+    int end   = rowPtr[i + 1];
+    for (int j = start; j < end; j++) {
+        int col = colIdx[j];
+        float val = csrVals[j];
+        // Select input vector
+        float x = (pc.inputFlag == 0u) ? p[col] : s[col];
+        // Apply inline preconditioner if precondFlag is set
+        if (pc.precondFlag != 0u) {
+            float d = diag[col];
+            if (abs(d) >= pc.diagMin) x = x / d;
+        }
+        sum += val * x;
+    }
+
+    if (pc.outputFlag == 0u) {
+        v[i] = sum;
+    } else {
+        t[i] = sum;
+    }
+}

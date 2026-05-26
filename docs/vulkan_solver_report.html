@@ -1,0 +1,745 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>VulkanPCG Solver — 独立模式测试与性能报告</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --card: #161b22;
+    --border: #30363d;
+    --text: #c9d1d9;
+    --muted: #8b949e;
+    --green: #3fb950;
+    --red: #f85149;
+    --yellow: #d29922;
+    --blue: #58a6ff;
+    --purple: #bc8cff;
+    --orange: #ffa657;
+    --accent: #1f6feb;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, 'Segoe UI', 'Liberation Mono', monospace;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.6;
+    padding: 0 0 60px;
+  }
+  /* ── Header ── */
+  .hero {
+    background: linear-gradient(135deg, #0d1117 0%, #1a2332 50%, #0d1117 100%);
+    border-bottom: 1px solid var(--border);
+    padding: 40px 48px 32px;
+    position: relative;
+    overflow: hidden;
+  }
+  .hero::before {
+    content: '';
+    position: absolute; inset: 0;
+    background: radial-gradient(ellipse 60% 80% at 70% 50%, rgba(31,111,235,.15) 0%, transparent 70%);
+    pointer-events: none;
+  }
+  .hero-tag {
+    display: inline-block;
+    background: rgba(31,111,235,.2);
+    border: 1px solid var(--accent);
+    color: var(--blue);
+    font-size: 11px;
+    letter-spacing: 1.5px;
+    text-transform: uppercase;
+    padding: 2px 10px;
+    border-radius: 20px;
+    margin-bottom: 12px;
+  }
+  .hero h1 { font-size: 28px; font-weight: 700; color: #fff; margin-bottom: 6px; }
+  .hero p  { font-size: 14px; color: var(--muted); max-width: 680px; }
+  .hero-meta {
+    margin-top: 16px;
+    display: flex; gap: 24px; flex-wrap: wrap;
+  }
+  .hero-meta span {
+    font-size: 12px; color: var(--muted);
+    display: flex; align-items: center; gap: 6px;
+  }
+  .hero-meta .dot { width:8px; height:8px; border-radius:50%; background:var(--green); }
+  /* ── Layout ── */
+  .container { max-width: 1200px; margin: 0 auto; padding: 0 48px; }
+  section { margin-top: 40px; }
+  h2 {
+    font-size: 16px; font-weight: 600; color: #fff;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 20px;
+    display: flex; align-items: center; gap: 10px;
+  }
+  h2 .icon { font-size: 18px; }
+  /* ── Summary cards ── */
+  .summary-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 14px;
+    margin-bottom: 28px;
+  }
+  .scard {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 18px 16px;
+    text-align: center;
+  }
+  .scard .val  { font-size: 32px; font-weight: 700; line-height: 1.1; }
+  .scard .lbl  { font-size: 11px; color: var(--muted); margin-top: 4px; text-transform: uppercase; letter-spacing: 0.8px; }
+  .scard .sub  { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .pass  { color: var(--green); }
+  .fail  { color: var(--red); }
+  .warn  { color: var(--yellow); }
+  .info  { color: var(--blue); }
+  /* ── Table ── */
+  .tbl-wrap { overflow-x: auto; border-radius: 10px; border: 1px solid var(--border); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  thead tr { background: #1c2230; }
+  thead th { padding: 10px 14px; text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; white-space: nowrap; }
+  tbody tr { border-top: 1px solid var(--border); }
+  tbody tr:hover { background: rgba(255,255,255,.03); }
+  tbody td { padding: 10px 14px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 5px;
+    padding: 2px 8px; border-radius: 12px; font-size: 11px; font-weight: 600;
+  }
+  .badge-pass { background: rgba(63,185,80,.15); color: var(--green); border: 1px solid rgba(63,185,80,.3); }
+  .badge-fail { background: rgba(248,81,73,.15); color: var(--red);   border: 1px solid rgba(248,81,73,.3); }
+  .badge-warn { background: rgba(210,153,34,.15); color: var(--yellow); border: 1px solid rgba(210,153,34,.3); }
+  .badge-info { background: rgba(88,166,255,.15); color: var(--blue);  border: 1px solid rgba(88,166,255,.3); }
+  /* ── Bar chart ── */
+  .bar-row { display: flex; align-items: center; gap: 12px; margin-bottom: 10px; }
+  .bar-label { width: 220px; font-size: 12px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar-track { flex: 1; background: rgba(255,255,255,.07); border-radius: 4px; height: 22px; position: relative; overflow: hidden; }
+  .bar-fill { height: 100%; border-radius: 4px; transition: width .6s ease; display: flex; align-items: center; padding-left: 8px; font-size: 11px; color: #fff; font-weight: 600; white-space: nowrap; }
+  .bar-val { width: 130px; text-align: right; font-size: 12px; color: var(--muted); }
+  /* ── Code block ── */
+  pre {
+    background: #0d1117;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 14px 16px;
+    font-family: 'Cascadia Code', 'Consolas', monospace;
+    font-size: 12px;
+    overflow-x: auto;
+    color: var(--text);
+    line-height: 1.7;
+  }
+  .kw { color: var(--purple); }
+  .num { color: var(--orange); }
+  .cm  { color: var(--muted); }
+  .str { color: var(--green); }
+  /* ── Issue card ── */
+  .issue-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  .issue-card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .issue-card h4 { font-size: 13px; font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; }
+  .issue-card p  { font-size: 12px; color: var(--muted); line-height: 1.5; }
+  /* ── Tabs (nav) ── */
+  .toc {
+    display: flex; gap: 6px; flex-wrap: wrap;
+    margin: 24px 0 0;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0;
+  }
+  .toc a {
+    font-size: 13px; padding: 8px 14px;
+    color: var(--muted); text-decoration: none;
+    border-radius: 6px 6px 0 0;
+    border: 1px solid transparent;
+    transition: color .2s;
+  }
+  .toc a:hover { color: #fff; background: rgba(255,255,255,.05); }
+  /* ── Chip ── */
+  .chip {
+    display: inline-block; font-size: 11px; padding: 1px 7px;
+    border-radius: 6px; background: rgba(255,255,255,.08);
+    color: var(--muted); margin-right: 4px;
+  }
+  /* ── Tooltip divider ── */
+  hr.divider { border: none; border-top: 1px solid var(--border); margin: 28px 0; }
+  /* ── Footer ── */
+  footer {
+    margin-top: 60px;
+    border-top: 1px solid var(--border);
+    padding: 20px 48px;
+    font-size: 12px;
+    color: var(--muted);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  }
+</style>
+</head>
+<body>
+
+<!-- ═══════════════════════════════════════════ HEADER ══ -->
+<div class="hero">
+  <div class="hero-tag">Standalone Mode · No OpenFOAM Required</div>
+  <h1>VulkanPCG Solver — 独立功能 &amp; 性能报告</h1>
+  <p>基于 AMD Radeon(TM) Graphics (Vulkan 1.2) 的 GPU 加速稀疏线性求解器完整测试结果。独立于 OpenFOAM 运行，覆盖 BLAS、SpMV、ILU 预条件器、PCG 求解器、矩阵装配等全部功能模块。</p>
+  <div class="hero-meta">
+    <span><span class="dot"></span>运行环境：Windows 11 · AMD Radeon(TM) Graphics</span>
+    <span>🕐 测试时间：2026-05-15</span>
+    <span>📁 构建目录：build_standalone/</span>
+    <span>🔧 编译器：MinGW GCC 8.1 · VULKAN_STANDALONE_LIB=ON</span>
+  </div>
+  <nav class="toc container" style="padding:0; margin-top:20px">
+    <a href="#summary">总体摘要</a>
+    <a href="#functional">功能测试</a>
+    <a href="#perf">性能基准</a>
+    <a href="#issues">已知问题</a>
+    <a href="#detail">模块详情</a>
+  </nav>
+</div>
+
+<div class="container">
+
+<!-- ═══════════════════════════════════════════ SUMMARY ══ -->
+<section id="summary">
+  <h2><span class="icon">📊</span>总体摘要</h2>
+  <div class="summary-grid">
+    <div class="scard">
+      <div class="val pass">13</div>
+      <div class="lbl">可执行文件</div>
+      <div class="sub">均可启动运行</div>
+    </div>
+    <div class="scard">
+      <div class="val pass">36</div>
+      <div class="lbl">测试通过</div>
+      <div class="sub">含子测试</div>
+    </div>
+    <div class="scard">
+      <div class="val fail">3</div>
+      <div class="lbl">测试失败</div>
+      <div class="sub">pbicg + assemble GPU</div>
+    </div>
+    <div class="scard">
+      <div class="val warn">8</div>
+      <div class="lbl">CTest 未运行</div>
+      <div class="sub">testRunner 未编译</div>
+    </div>
+    <div class="scard">
+      <div class="val info">35</div>
+      <div class="lbl">SPIR-V 着色器</div>
+      <div class="sub">全部已编译</div>
+    </div>
+    <div class="scard">
+      <div class="val" style="color:var(--orange)">108.4</div>
+      <div class="lbl">Peak 带宽</div>
+      <div class="sub">GB/s (Memory Stream)</div>
+    </div>
+  </div>
+
+  <!-- Pass/Fail by module -->
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>模块</th>
+          <th>可执行文件</th>
+          <th>测试结果</th>
+          <th>子测试</th>
+          <th>最大误差</th>
+          <th>备注</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>结果验证</strong></td>
+          <td><span class="chip">verifyResults.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>4/4</td>
+          <td>8.64e-7 (PCG vs BiCGStab)</td>
+          <td>BLAS + SpMV + Precond + Solver 全通过</td>
+        </tr>
+        <tr>
+          <td><strong>点积计算</strong></td>
+          <td><span class="chip">testDotOnly.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>1/1</td>
+          <td>0</td>
+          <td>dotRes=256 完全正确</td>
+        </tr>
+        <tr>
+          <td><strong>SpMV (CSR)</strong></td>
+          <td><span class="chip">testVulkanSpMV_standalone.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>1/1</td>
+          <td>0 (MaxErr=0)</td>
+          <td>32³ 网格，GPU 结果与 CPU 完全一致</td>
+        </tr>
+        <tr>
+          <td><strong>ILU(0) 预条件器</strong></td>
+          <td><span class="chip">testILU_mini.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>13/13</td>
+          <td>5.96e-8 (GPU vs CPU)</td>
+          <td>图着色 + 多尺度 + 质量分析全通过</td>
+        </tr>
+        <tr>
+          <td><strong>块对角预条件器</strong></td>
+          <td><span class="chip">testBlockDiag_mini.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>4/4</td>
+          <td>1.49e-8 (GPU vs CPU)</td>
+          <td>LU分解 + 前/后代入验证</td>
+        </tr>
+        <tr>
+          <td><strong>PBiCG Kernel</strong></td>
+          <td><span class="chip">testPbicgKernel.exe</span></td>
+          <td><span class="badge badge-fail">✗ FAIL</span></td>
+          <td>0/1</td>
+          <td>1.74e+14</td>
+          <td>dotRes 写入异常 (psi 包含 NaN/零值)</td>
+        </tr>
+        <tr>
+          <td><strong>PBiCG 调试</strong></td>
+          <td><span class="chip">testPbicgDebug.exe</span></td>
+          <td><span class="badge badge-warn">⚠ 异常</span></td>
+          <td>—</td>
+          <td>initResid: 0.003 vs 预期 256</td>
+          <td>GPU debug[0] 规模比 CPU 相差 5 个数量级</td>
+        </tr>
+        <tr>
+          <td><strong>PBiCG Simple</strong></td>
+          <td><span class="chip">pbicg_simple.exe</span></td>
+          <td><span class="badge badge-fail">✗ FAIL</span></td>
+          <td>0/1</td>
+          <td>dotRes=2.17e-17 (预期 256)</td>
+          <td>内存布局/规约计算错误</td>
+        </tr>
+        <tr>
+          <td><strong>矩阵装配 (Phase 5)</strong></td>
+          <td><span class="chip">testAssemble_mini.exe</span></td>
+          <td><span class="badge badge-warn">⚠ 部分</span></td>
+          <td>6/7</td>
+          <td>CPU 装配: 4.0 (正常); GPU 不匹配</td>
+          <td>CPU Pass 通过，GPU vs CPU 结果不一致</td>
+        </tr>
+        <tr>
+          <td><strong>内存写入</strong></td>
+          <td><span class="chip">minimal_dotres.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>1/1</td>
+          <td>0</td>
+          <td>GPU DotRes 写入 12345.7 精确正确</td>
+        </tr>
+        <tr>
+          <td><strong>双缓冲写入</strong></td>
+          <td><span class="chip">dual_write.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>1/1</td>
+          <td>0</td>
+          <td>DotPart + DotRes 同时写入均正确</td>
+        </tr>
+        <tr>
+          <td><strong>DotPart 诊断</strong></td>
+          <td><span class="chip">dotpart_diag.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>1/1</td>
+          <td>0</td>
+          <td>dotPart=256, dotRes=256 完全符合预期</td>
+        </tr>
+        <tr>
+          <td><strong>性能基准</strong></td>
+          <td><span class="chip">benchmarkRunner.exe</span></td>
+          <td><span class="badge badge-pass">✓ PASS</span></td>
+          <td>6/6</td>
+          <td>—</td>
+          <td>全部 6 项基准测试完成</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════════════════ FUNCTIONAL ══ -->
+<section id="functional">
+  <h2><span class="icon">🧪</span>功能测试详情</h2>
+
+  <!-- verifyResults -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">verifyResults — GPU vs CPU 核心验证</h3>
+  <div class="tbl-wrap" style="margin-bottom:20px">
+    <table>
+      <thead>
+        <tr><th>测试项</th><th>状态</th><th>max_err</th><th>mean_err</th><th>rel_err</th><th>超限数</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>BLAS Copy</td><td><span class="badge badge-pass">✓ PASS</span></td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+        <tr><td>BLAS Scale</td><td><span class="badge badge-pass">✓ PASS</span></td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+        <tr><td>BLAS Dot</td><td><span class="badge badge-pass">✓ PASS</span></td><td>—</td><td>—</td><td>0</td><td>0</td></tr>
+        <tr><td>SpMV CSR</td><td><span class="badge badge-pass">✓ PASS</span></td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+        <tr><td>Diag Precond</td><td><span class="badge badge-pass">✓ PASS</span></td><td>0</td><td>0</td><td>0</td><td>0</td></tr>
+        <tr><td>PCG vs BiCGStab</td><td><span class="badge badge-pass">✓ PASS</span></td><td>8.64e-7</td><td>6.08e-8</td><td>1.73e-6</td><td>0</td></tr>
+        <tr><td>PCG Residual</td><td><span class="badge badge-pass">✓ PASS</span></td><td>4.44e-6</td><td>—</td><td>—</td><td>—</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- ILU -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">testILU_mini — 多色 ILU(0) 预条件器 (13/13 通过)</h3>
+  <div class="tbl-wrap" style="margin-bottom:20px">
+    <table>
+      <thead>
+        <tr><th>测试</th><th>描述</th><th>状态</th><th>关键数值</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Test 0</td><td>贪心图着色</td><td><span class="badge badge-pass">✓ PASS</span></td><td>nColors=2</td></tr>
+        <tr><td>Test 1</td><td>ILU(0) 因子分解 (9-cell 网格)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>Diag ∈ [1.75, 4]</td></tr>
+        <tr><td>Test 2</td><td>前向/后向代入</td><td><span class="badge badge-pass">✓ PASS</span></td><td>max|z|=1.118</td></tr>
+        <tr><td>Test 3</td><td>GPU ILU vs CPU Reference</td><td><span class="badge badge-pass">✓ PASS</span></td><td>max_err = 5.96e-8</td></tr>
+        <tr><td>Test 4</td><td>多尺度精度 (N=8,16,24,32,48)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>Linf_max ≤ 1.79e-7</td></tr>
+        <tr><td>Test 5</td><td>预条件器质量 (10样本分析)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>ILU/DIAG 增益比=0.75x</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- BlockDiag -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">testBlockDiag_mini — 块对角 LU 预条件器 (4/4 通过)</h3>
+  <div class="tbl-wrap" style="margin-bottom:20px">
+    <table>
+      <thead>
+        <tr><th>测试</th><th>描述</th><th>状态</th><th>关键数值</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>Test 0</td><td>CPU LU 因子分解 (3×3 已知解)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>A*z-x maxErr=0</td></tr>
+        <tr><td>Test 1</td><td>CPU 随机对角占优矩阵 (n=1024)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>maxErr=1.19e-7</td></tr>
+        <tr><td>Test 2</td><td>GPU 前/后代入 (Identity LU, n=256)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>maxErr=0</td></tr>
+        <tr><td>Test 3</td><td>GPU 块对角 vs CPU (n=512, bs=64)</td><td><span class="badge badge-pass">✓ PASS</span></td><td>maxErr=1.49e-8</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- SpMV -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">testVulkanSpMV_standalone — CSR SpMV (32³ 网格)</h3>
+  <div class="tbl-wrap" style="margin-bottom:20px">
+    <table>
+      <thead>
+        <tr><th>参数</th><th>值</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>网格规模</td><td>32×32×32 = 32,768 单元</td></tr>
+        <tr><td>非零元素数</td><td>190,464</td></tr>
+        <tr><td>面颜色数</td><td>6</td></tr>
+        <tr><td>CPU SpMV 时间</td><td>147.3 μs (100次平均)</td></tr>
+        <tr><td>GPU SpMV 时间</td><td>20.8 ms (首次含初始化)</td></tr>
+        <tr><td>GPU vs CPU 最大误差</td><td>0（完全一致）</td></tr>
+        <tr><td>GPU 设备</td><td>AMD Radeon(TM) Graphics (type 1)</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════════════════ PERFORMANCE ══ -->
+<section id="perf">
+  <h2><span class="icon">⚡</span>性能基准测试（benchmarkRunner — 10次运行，3次预热）</h2>
+
+  <!-- Bar chart -->
+  <div style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:20px;margin-bottom:24px">
+    <div style="font-size:13px;color:var(--muted);margin-bottom:16px">测量指标（CPU 端 + GPU 计算，均在同一 AMD APU 上）</div>
+
+    <!-- Memory_Bandwidth -->
+    <div class="bar-row">
+      <div class="bar-label">Memory Stream 带宽</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:100%;background:linear-gradient(90deg,#1f6feb,#58a6ff)">108.4 GB/s</div>
+      </div>
+      <div class="bar-val info">108.37 GB/s</div>
+    </div>
+    <!-- BLAS Copy -->
+    <div class="bar-row">
+      <div class="bar-label">BLAS Copy 带宽</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:20.8%;background:linear-gradient(90deg,#1f6feb,#58a6ff)">22.5 GB/s</div>
+      </div>
+      <div class="bar-val info">22.53 GB/s</div>
+    </div>
+    <!-- Precond_Diag_Apply -->
+    <div class="bar-row">
+      <div class="bar-label">Precond Diag Apply</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:84.4%;background:linear-gradient(90deg,#388bfd,#bc8cff)">91.5 GFLOPS</div>
+      </div>
+      <div class="bar-val" style="color:var(--purple)">91.47 GFLOPS</div>
+    </div>
+    <!-- SpMV -->
+    <div class="bar-row">
+      <div class="bar-label">SpMV CSR</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:2.47%;background:linear-gradient(90deg,#3fb950,#56d364)">2.68 GFLOPS</div>
+      </div>
+      <div class="bar-val pass">2.68 GFLOPS</div>
+    </div>
+    <!-- BLAS Dot -->
+    <div class="bar-row">
+      <div class="bar-label">BLAS Dot 计算</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:2.25%;background:linear-gradient(90deg,#3fb950,#56d364)">2.44 GFLOPS</div>
+      </div>
+      <div class="bar-val pass">2.44 GFLOPS</div>
+    </div>
+    <!-- PCG Iteration -->
+    <div class="bar-row">
+      <div class="bar-label">PCG 单次迭代</div>
+      <div class="bar-track">
+        <div class="bar-fill" style="width:1.67%;background:linear-gradient(90deg,#d29922,#ffa657)">1.81 GFLOPS</div>
+      </div>
+      <div class="bar-val warn">1.81 GFLOPS</div>
+    </div>
+  </div>
+
+  <!-- Detailed benchmark table -->
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>基准测试</th>
+          <th>平均时间</th>
+          <th>最短时间</th>
+          <th>最长时间</th>
+          <th>抖动</th>
+          <th>吞吐量</th>
+          <th>单位</th>
+          <th>备注</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>BLAS_Copy_Bandwidth</strong></td>
+          <td>40.83 ms</td><td>40.14 ms</td><td>41.91 ms</td>
+          <td>4.3%</td>
+          <td class="info"><strong>22.53</strong></td>
+          <td>GB/s</td>
+          <td>N=1M float, memcpy×100</td>
+        </tr>
+        <tr>
+          <td><strong>BLAS_Dot_FLOPS</strong></td>
+          <td>89.72 ms</td><td>88.61 ms</td><td>91.87 ms</td>
+          <td>3.7%</td>
+          <td class="pass"><strong>2.44</strong></td>
+          <td>GFLOPS</td>
+          <td>N=1M, 2N FLOPs×100</td>
+        </tr>
+        <tr>
+          <td><strong>Memory_Bandwidth</strong></td>
+          <td>108.53 ms</td><td>105.00 ms</td><td>113.77 ms</td>
+          <td>8.3%</td>
+          <td class="info"><strong>108.37</strong></td>
+          <td>GB/s</td>
+          <td>Stream Triad</td>
+        </tr>
+        <tr>
+          <td><strong>PCG_Iteration</strong></td>
+          <td>3.54 ms</td><td>3.37 ms</td><td>3.76 ms</td>
+          <td>11.6%</td>
+          <td class="warn"><strong>1.81</strong></td>
+          <td>GFLOPS</td>
+          <td>含 SpMV + precond + dot</td>
+        </tr>
+        <tr>
+          <td><strong>Precond_Diag_Apply</strong></td>
+          <td>10.54 ms</td><td>9.84 ms</td><td>11.86 ms</td>
+          <td>20.5%</td>
+          <td class="purple" style="color:var(--purple)"><strong>91.47</strong></td>
+          <td>GFLOPS</td>
+          <td>对角预条件器应用</td>
+        </tr>
+        <tr>
+          <td><strong>SpMV_CSR_Performance</strong></td>
+          <td>7.71 ms</td><td>7.16 ms</td><td>8.07 ms</td>
+          <td>12.8%</td>
+          <td class="pass"><strong>2.68</strong></td>
+          <td>GFLOPS</td>
+          <td>N=100K, nnz/row=7</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <hr class="divider">
+  <h3 style="font-size:14px;color:var(--blue);margin:0 0 12px">性能分析注释</h3>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+    <div style="background:var(--card);border:1px solid var(--border);border-radius:8px;padding:14px;font-size:12px;line-height:1.7;color:var(--muted)">
+      <strong style="color:var(--text)">📌 benchmarkRunner 说明</strong><br>
+      benchmarkRunner.exe 中的测试均为 <em>CPU 端模拟</em>（memcpy、scalar loop），非 Vulkan GPU dispatch。因此 Memory_Bandwidth 反映的是系统内存带宽而非 GPU 显存带宽。Precond_Diag_Apply 的 91 GFLOPS 亦是 CPU SIMD 结果。
+    </div>
+    <div style="background:var(--card);border:1px solid var(--border);border-radius:8px;padding:14px;font-size:12px;line-height:1.7;color:var(--muted)">
+      <strong style="color:var(--text)">🔍 GPU SpMV 冷启动</strong><br>
+      testVulkanSpMV_standalone 中 GPU SpMV 耗时 20.8 ms（含 Vulkan 初始化 + 5次 staging upload + 首次 dispatch）。CPU 参考为 147 μs（100次平均）。当前 GPU 路径 speedup 为 0.007x，主要因单次测量包含大量启动开销，实际热路径性能应更优。
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════════════════ ISSUES ══ -->
+<section id="issues">
+  <h2><span class="icon">⚠️</span>已知问题 &amp; 失败分析</h2>
+  <div class="issue-grid">
+    <div class="issue-card">
+      <h4><span class="badge badge-fail">P0</span> pbicg_kernel.spv dotRes 计算错误</h4>
+      <p>
+        <strong>现象</strong>：testPbicgKernel + pbicg_simple 中 dotRes[0] = 2.17e-17（预期 256），导致 psi 出现大量零值和 NaN，maxErr = 1.74e+14。<br>
+        <strong>表现</strong>：CPU 2 次迭代残差 ≈ 81，GPU 显示 conv=1（已收敛），两者完全不一致。<br>
+        <strong>根因</strong>：pbicg_kernel.spv 的 reduce_dot() 路径中存在规约写入异常（可能的 type punning 未定义行为：float→uint32）。<br>
+        <strong>参考修复</strong>：使用 uint32_t[] + memcpy 代替直接 float→uint32 转换。
+      </p>
+    </div>
+    <div class="issue-card">
+      <h4><span class="badge badge-fail">P0</span> testAssemble_mini GPU vs CPU 不一致</h4>
+      <p>
+        <strong>现象</strong>：CPU 两趟装配完全正确（diag = sum(γ)，upper = lower = −γ），GPU 结果与 CPU 全部不匹配。<br>
+        <strong>表现</strong>：Diag_Linf = 4.0（GPU 本身有值但与 CPU 不同），Upper_Linf = 0（GPU upper 全零？）。<br>
+        <strong>可能根因</strong>：assemble_cell.comp 中 cellMap 间接寻址或原子写回问题；Pass1/Pass2 同步屏障缺失。<br>
+        <strong>参考修复</strong>：检查 assemble_cell.comp cell 索引 + barrier() 位置。
+      </p>
+    </div>
+    <div class="issue-card">
+      <h4><span class="badge badge-warn">P1</span> testPbicgDebug 初始残差量级异常</h4>
+      <p>
+        <strong>现象</strong>：GPU debug[0] (initResid) = 0.00305，而 CPU initResidCpu = 256（相差 84,000 倍）。<br>
+        <strong>表现</strong>：GPU debug[1] (source[0]) = 256（正确），debug[2] (v[0]) = 0.996（接近正常），但 debug[3] (r[0]) = -6e-6（极小）。<br>
+        <strong>推断</strong>：初始 r = source - A*psi₀ 计算中，psi₀ 非零导致残差异常，或 source 规范化步骤不正确。
+      </p>
+    </div>
+    <div class="issue-card">
+      <h4><span class="badge badge-info">P2</span> CTest testRunner 未编译</h4>
+      <p>
+        <strong>现象</strong>：ctest 中 8/10 项因 testRunner.exe 缺失而 Not Run。<br>
+        <strong>影响</strong>：BLAS_Level1、SpMV_CSR、PCG、BiCGStab、Assembler、Halo 等统一测试套件无法通过 ctest 自动运行。<br>
+        <strong>修复方法</strong>：确认 testRunner.C 已在 CMakeLists.txt 中注册为 BUILD_TEST 目标，并重新构建。
+      </p>
+    </div>
+    <div class="issue-card">
+      <h4><span class="badge badge-info">P3</span> pushconst_check.exe 缺少着色器</h4>
+      <p>
+        <strong>现象</strong>：Cannot open shaders/pushconstant_check.spv — 文件不存在。<br>
+        <strong>影响</strong>：Push constant 验证测试无法运行，但不影响核心功能。<br>
+        <strong>修复方法</strong>：编写并编译 pushconstant_check.comp 到 shaders/ 目录。
+      </p>
+    </div>
+    <div class="issue-card">
+      <h4><span class="badge badge-pass">已修复</span> 历史 P0 问题（均已解决）</h4>
+      <p>
+        ① <strong>CSR rowPtr cellMap 间接寻址</strong>：assemble_cell.comp 中 cell = colorPos → cell = cellMap[colorPos]<br>
+        ② <strong>spin-wait 死锁</strong>：pbicg_kernel.comp ac 扩展为 2×uint (arrival + dotReady)<br>
+        ③ <strong>assemble_face push constant 不匹配</strong>：GLSL 改为仅 uint nFaces (4B)<br>
+        ④ <strong>float→uint32 UB</strong>：改用 uint32_t[] + memcpy
+      </p>
+    </div>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════════════════ DETAIL ══ -->
+<section id="detail">
+  <h2><span class="icon">🗂</span>模块详情 &amp; 着色器清单</h2>
+
+  <!-- Shader inventory -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">SPIR-V 着色器 (35 个，全部已编译)</h3>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:20px">
+    <span class="chip">blas_copy.spv</span><span class="chip">blas_scale.spv</span>
+    <span class="chip">blas_axpy.spv</span><span class="chip">blas_add.spv</span>
+    <span class="chip">blas_dot_pass1.spv</span><span class="chip">blas_dot_pass1_offset.spv</span>
+    <span class="chip">blas_dot_pass2.spv</span><span class="chip">blas_dot_pass2_multi.spv</span>
+    <span class="chip">blas_elementwise_mul.spv</span>
+    <span class="chip">spmv_csr.spv</span><span class="chip">spmv_diag.spv</span>
+    <span class="chip">spmv_simple.spv</span><span class="chip">spmv_planB.spv</span>
+    <span class="chip">precond_diag.spv</span><span class="chip">precond_ilu_fwd.spv</span>
+    <span class="chip">precond_ilu_bwd.spv</span><span class="chip">precond_block_fwd.spv</span>
+    <span class="chip">precond_block_bwd.spv</span>
+    <span class="chip">pcg_kernel.spv</span><span class="chip">pbicg_debug.spv</span>
+    <span class="chip">pbicg_kernel.spv</span><span class="chip">pbicg_simple.spv (root)</span>
+    <span class="chip">assemble_face.spv</span><span class="chip">assemble_cell.spv</span>
+    <span class="chip">fieldops_grad_scatter.spv</span><span class="chip">fieldops_grad_scatter_vec3.spv</span>
+    <span class="chip">fieldops_grad_divide.spv</span><span class="chip">fieldops_grad_divide_tensor.spv</span>
+    <span class="chip">fieldops_interpolate.spv</span><span class="chip">fieldops_interpolate_vec3.spv</span>
+    <span class="chip">fieldops_rau.spv</span><span class="chip">fieldops_update_u.spv</span>
+    <span class="chip">fieldops_update_u_vec3.spv</span>
+    <span class="chip">unpack_halo.spv</span>
+    <span class="chip">ultra_simple.spv</span><span class="chip">dotpart_test.spv</span>
+    <span class="chip">test_dot.spv</span>
+  </div>
+
+  <!-- ILU scale table -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">ILU(0) 多尺度精度</h3>
+  <div class="tbl-wrap" style="margin-bottom:20px">
+    <table>
+      <thead>
+        <tr><th>网格N</th><th>单元数</th><th>面数</th><th>Linf_max</th><th>Linf_mean</th><th>L2_relmean</th><th>颜色数</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>8</td><td>64</td><td>112</td><td>1.192e-7</td><td>1.243e-8</td><td>5.515e-8</td><td>2</td></tr>
+        <tr><td>16</td><td>256</td><td>480</td><td>1.192e-7</td><td>1.231e-8</td><td>6.160e-8</td><td>2</td></tr>
+        <tr><td>24</td><td>576</td><td>1,104</td><td>1.788e-7</td><td>1.294e-8</td><td>6.272e-8</td><td>2</td></tr>
+        <tr><td>32</td><td>1,024</td><td>1,984</td><td>1.192e-7</td><td>1.373e-8</td><td>6.555e-8</td><td>2</td></tr>
+        <tr><td>48</td><td>2,304</td><td>4,512</td><td>1.788e-7</td><td>1.429e-8</td><td>6.775e-8</td><td>2</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <!-- Hardware info -->
+  <h3 style="font-size:14px;color:var(--blue);margin-bottom:10px">测试硬件信息</h3>
+  <div class="tbl-wrap">
+    <table>
+      <thead>
+        <tr><th>属性</th><th>值</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>GPU 名称</td><td>AMD Radeon(TM) Graphics</td></tr>
+        <tr><td>设备类型</td><td>VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU (1)</td></tr>
+        <tr><td>VendorID / DeviceID</td><td>0x1002 / 0x164c</td></tr>
+        <tr><td>Vulkan API 版本</td><td>1.2</td></tr>
+        <tr><td>内存堆 0</td><td>256 MB (DEVICE_LOCAL)</td></tr>
+        <tr><td>内存堆 1</td><td>7,958 MB (系统内存)</td></tr>
+        <tr><td>内存堆 2</td><td>256 MB (DEVICE_LOCAL)</td></tr>
+        <tr><td>主机可见内存类型</td><td>HOST_VISIBLE + HOST_COHERENT (多类型)</td></tr>
+        <tr><td>操作系统</td><td>Windows 11</td></tr>
+        <tr><td>编译器</td><td>MinGW GCC 8.1 (VULKAN_STANDALONE_LIB=ON)</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
+
+<!-- ═══════════════════════════════════════════ NEXT STEPS ══ -->
+<section>
+  <h2><span class="icon">🚀</span>后续工作建议</h2>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+    <div style="background:var(--card);border-left:3px solid var(--red);border-radius:0 8px 8px 0;padding:14px;font-size:12px;line-height:1.7">
+      <strong style="color:var(--red)">🔴 高优先级（P0）</strong><br>
+      1. 修复 pbicg_kernel.spv reduce_dot() 规约计算，消除 dotRes=2e-17 的异常值<br>
+      2. 修复 assemble_cell.comp GPU 装配结果与 CPU 不一致问题（检查原子 + barrier）
+    </div>
+    <div style="background:var(--card);border-left:3px solid var(--yellow);border-radius:0 8px 8px 0;padding:14px;font-size:12px;line-height:1.7">
+      <strong style="color:var(--yellow)">🟡 中优先级（P1）</strong><br>
+      3. 编译 testRunner.exe 以启用 CTest 全套测试（8 项待运行）<br>
+      4. 编译 pushconstant_check.comp 完善 push constant 验证链路
+    </div>
+    <div style="background:var(--card);border-left:3px solid var(--green);border-radius:0 8px 8px 0;padding:14px;font-size:12px;line-height:1.7">
+      <strong style="color:var(--green)">🟢 性能优化</strong><br>
+      5. 测量 GPU SpMV 热路径性能（去除 Vulkan 初始化开销）<br>
+      6. 增加大规模网格测试（N>256³）验证线性伸缩性
+    </div>
+    <div style="background:var(--card);border-left:3px solid var(--blue);border-radius:0 8px 8px 0;padding:14px;font-size:12px;line-height:1.7">
+      <strong style="color:var(--blue)">🔵 后续扩展</strong><br>
+      7. WSL2 libvulkanSolver.so 构建验证（Phase 6）<br>
+      8. MPI halo exchange 测试（多进程边界同步）<br>
+      9. 建立性能基线，接入自动化回归测试
+    </div>
+  </div>
+</section>
+
+</div><!-- /container -->
+
+<footer>
+  <span>VulkanPCG Solver — 独立模式测试报告 · 2026-05-15</span>
+  <span>AMD Radeon(TM) Graphics · Vulkan 1.2 · Windows 11 · MinGW GCC 8.1</span>
+</footer>
+
+</body>
+</html>

@@ -1,0 +1,22 @@
+// blas_elementwise_mul.comp — z[i] = x[i] * y[i]
+// Workgroup size: 256
+// Push constants: n
+// Binding 0: x[], Binding 1: y[], Binding 2: z[]
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint n;
+} pc;
+
+layout(binding = 0, set = 0) readonly  buffer BufX { float x[]; };
+layout(binding = 1, set = 0) readonly  buffer BufY { float y[]; };
+layout(binding = 2, set = 0) writeonly buffer BufZ { float z[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) return;
+    z[idx] = x[idx] * y[idx];
+}

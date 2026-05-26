@@ -1,0 +1,92 @@
+// precond_block_fwd.comp — Block-Diagonal Preconditioner: Forward Substitution
+//
+// Solves  L * y_block = x_block  for each block independently.
+//
+// Layout:
+//   - bufBlockLU: packed LU factors, column-major per block.
+//                 Block b occupies bytes [blockOffsets[b] .. blockOffsets[b+1]).
+//                 Within a bs×bs block:
+//                   L stored in lower triangle (diagonal = 1, implicitly)
+//                   U stored in upper triangle (including diagonal)
+//                 Packed as float[bs*bs], row-major within block.
+//
+//   - bufBlockOffsets: int[nBlocks+1], blockOffsets[b] = start float index of block b
+//
+//   - bufCellBlockId: uint[n] — maps cell i → block index
+//   - bufCellPosInBlock: uint[n] — position of cell i within its block (0..bs-1)
+//
+//   - bufX: input  vector (read-only)
+//   - bufY: output vector (write)
+//
+// Dispatch: nBlocks workgroups, local_size_x = BLOCK_SIZE (compile-time specialization)
+//
+// Algorithm per workgroup (1 block):
+//   shared float xs[BLOCK_SIZE];
+//   // Load x for this block
+//   xs[local_id] = bufX[ block_start + local_id ];
+//   // Forward substitution: y[0] = xs[0] / L[0,0]  (but L diag=1)
+//   //   y[i] = xs[i] - sum_{j<i} L[i,j]*y[j]
+//   // Results written to bufY[ block_start + local_id ]
+//
+// Note: forward substitution is inherently sequential within a block.
+// We use a single thread (local_id == 0) to do the sequential loop,
+// or use a wavefront serial scan for small bs.
+// For bs <= 256: thread 0 performs the sequential forward sweep,
+// then barrier, then all threads write result.
+
+#version 450
+
+layout(local_size_x = 1) in;   // 1 thread per workgroup handles the sequential scan
+
+layout(push_constant) uniform PushConst {
+    uint nBlocks;    // number of blocks
+    uint blockSize;  // bs: cells per block (uniform)
+    uint n;          // total cells
+} pc;
+
+// LU factors for all blocks: float[sum(bs_b * bs_b)]
+// For uniform blockSize: block b at offset b * blockSize * blockSize
+layout(set = 0, binding = 0) readonly buffer BufBlockLU {
+    float lu[];
+};
+
+// Input vector x
+layout(set = 0, binding = 1) readonly buffer BufX {
+    float x[];
+};
+
+// Output vector y (forward sub result: L\x per block)
+layout(set = 0, binding = 2) buffer BufY {
+    float y[];
+};
+
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.nBlocks) return;
+
+    uint bs = pc.blockSize;
+    uint luOffset = b * bs * bs;    // start of L/U data for block b
+    uint vecOffset = b * bs;        // start of x/y data for block b
+
+    // Guard: don't exceed total cells
+    uint actualBs = bs;
+    if (vecOffset + bs > pc.n) {
+        actualBs = pc.n - vecOffset;
+    }
+
+    // Forward substitution: solve L * y_block = x_block
+    // L is stored in lower triangle (row-major), diagonal = 1 (implicit)
+    // lu[i * bs + j] = L[i][j]  for j < i
+    // lu[i * bs + i] = U[i][i]  (used in backward pass, not here)
+    for (uint i = 0; i < actualBs; i++) {
+        float val = x[vecOffset + i];
+
+        // Subtract known y values: val -= sum_{j=0}^{i-1} L[i][j] * y[j]
+        for (uint j = 0; j < i; j++) {
+            val -= lu[luOffset + i * bs + j] * y[vecOffset + j];
+        }
+
+        // L diagonal = 1 (implicit), so y[i] = val
+        y[vecOffset + i] = val;
+    }
+}

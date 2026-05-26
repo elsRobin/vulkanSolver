@@ -1,0 +1,83 @@
+#version 450
+// fieldops_grad_scatter_vec3.comp — fvc::grad (Gauss) scatter phase for vector fields
+// For each internal face f in current color group:
+//   T = outerProduct(Sf_vec3[f], phiFace_vec3[f])   // 3x3 tensor (9 floats)
+//   grad[owner[f]]   += T
+//   grad[neighbour[f]] -= T
+//
+// Outer product: Sf(sx,sy,sz) * phi(px,py,pz)
+//   T.xx=sx*px  T.xy=sx*py  T.xz=sx*pz
+//   T.yx=sy*px  T.yy=sy*py  T.yz=sy*pz
+//   T.zx=sz*px  T.zy=sz*py  T.zz=sz*pz
+//
+// Storage: tensor stored as flat float[cell*9 + comp], comp=0..8
+//   comp order: xx,xy,xz, yx,yy,yz, zx,zy,zz (OpenFOAM row-major)
+//
+// Dispatched per color group to avoid race conditions.
+
+layout(local_size_x = 256) in;
+
+layout(binding = 0, std430) readonly buffer BufSf      { float SfVec[]; };     // nFaces*3
+layout(binding = 1, std430) readonly buffer BufPhiF    { float phiF[]; };      // nFaces*3
+layout(binding = 2, std430) buffer       BufGrad     { float grad[]; };       // nCells*9
+layout(binding = 3, std430) readonly buffer BufOwner   { int   owner[]; };
+layout(binding = 4, std430) readonly buffer BufNeigh   { int   neighbour[]; };
+layout(binding = 5, std430) readonly buffer BufFaceIdx { int faceIdx[]; };
+
+// Uniform buffer: number of faces in current color group
+layout(binding = 6, std140) uniform UBO {
+    int nFacesThisColor;
+    int _pad;
+};
+
+void main() {
+    uint tid = gl_GlobalInvocationID.x;
+    if (uint(nFacesThisColor) <= 0u || tid >= uint(nFacesThisColor)) return;
+
+    int f = faceIdx[tid];
+    int o = owner[f];
+    int n = neighbour[f];
+
+    float sx = SfVec[f * 3u];
+    float sy = SfVec[f * 3u + 1u];
+    float sz = SfVec[f * 3u + 2u];
+
+    float px = phiF[f * 3u];
+    float py = phiF[f * 3u + 1u];
+    float pz = phiF[f * 3u + 2u];
+
+    // Outer product Sf * phi (row-major tensor components)
+    float txx = sx * px;
+    float txy = sx * py;
+    float txz = sx * pz;
+    float tyx = sy * px;
+    float tyy = sy * py;
+    float tyz = sy * pz;
+    float tzx = sz * px;
+    float tzy = sz * py;
+    float tzz = sz * pz;
+
+    // owner += T
+    uint o9 = uint(o) * 9u;
+    grad[o9]     += txx;
+    grad[o9 + 1u] += txy;
+    grad[o9 + 2u] += txz;
+    grad[o9 + 3u] += tyx;
+    grad[o9 + 4u] += tyy;
+    grad[o9 + 5u] += tyz;
+    grad[o9 + 6u] += tzx;
+    grad[o9 + 7u] += tzy;
+    grad[o9 + 8u] += tzz;
+
+    // neighbour -= T
+    uint n9 = uint(n) * 9u;
+    grad[n9]     -= txx;
+    grad[n9 + 1u] -= txy;
+    grad[n9 + 2u] -= txz;
+    grad[n9 + 3u] -= tyx;
+    grad[n9 + 4u] -= tyy;
+    grad[n9 + 5u] -= tyz;
+    grad[n9 + 6u] -= tzx;
+    grad[n9 + 7u] -= tzy;
+    grad[n9 + 8u] -= tzz;
+}

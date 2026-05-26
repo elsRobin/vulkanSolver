@@ -1,0 +1,22 @@
+// blas_add.comp — y = alpha * x + beta * y
+// Workgroup size: 256
+// Push constants: n, alpha, beta
+
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PushConst {
+    uint  n;
+    float alpha;
+    float beta;
+} pc;
+
+layout(binding = 0, set = 0) readonly  buffer BufX { float x[]; };
+layout(binding = 1, set = 0) buffer BufY { float y[]; };
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.n) return;
+    y[idx] = pc.alpha * x[idx] + pc.beta * y[idx];
+}
